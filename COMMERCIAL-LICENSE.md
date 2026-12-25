@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 Ravenscar AI. All rights reserved.
 
-**WholeChip** (`https://github.com/RavenscarAI/wholechip`) is dual-licensed by **Ravenscar AI**:
+**WholeChip** (`https://github.com/RavenscarAI/WholeChip`) is dual-licensed by **Ravenscar AI**:
 
 ## 1. Open-Source License (GNU AGPL-3.0)
 You may freely use, study, modify, benchmark, and redistribute WholeChip under the terms of the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [LICENSE](LICENSE)).

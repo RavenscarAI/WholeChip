@@ -2,7 +2,7 @@
 
 **Authors:** Barnaby Carter-Scofield & Jo Fletcher, Founders of Ravenscar AI  
 **Date:** December 25, 2026  
-**Repository:** https://github.com/RavenscarAI/wholechip  
+**Repository:** https://github.com/RavenscarAI/WholeChip  
 **Website & Contact:** https://ravenscar.ai/wholechip · `hello@ravenscar.ai` · `@RavenscarAI` (X)  
 **Hardware Under Test:** Stock 16 GB Apple M6 Mac mini (`Mac18,5`, `applegpu_g18g`, macOS `27.2.1` build `26B131`, Swift `6.4.4`, SIP enabled)
 
@@ -67,4 +67,4 @@ WholeChip's three multipliers—`~2.6×` FP8 NAX training, `~35%` RAM savings fr
 
 ## 4. Verification & Reproducibility
 
-All 30 unit tests pass (`swift test`, 0 failures, 0 skipped), covering FP8 NAX + Direct-Device FlashAttention-2 vs. FP16 numerical parity, BF16 multi-microbatch gradient accumulation and AdamW convergence, Rule-5 NaN/Inf halts, frozen ANE teacher cosine parity, zero-copy `IOSurface` ↔ `MTLBuffer` round-trips, and exact token-for-token speculative parity. Full reproduction commands are published at https://github.com/RavenscarAI/wholechip.
+All 30 unit tests pass (`swift test`, 0 failures, 0 skipped), covering FP8 NAX + Direct-Device FlashAttention-2 vs. FP16 numerical parity, BF16 multi-microbatch gradient accumulation and AdamW convergence, Rule-5 NaN/Inf halts, frozen ANE teacher cosine parity, zero-copy `IOSurface` ↔ `MTLBuffer` round-trips, and exact token-for-token speculative parity. Full reproduction commands are published at https://github.com/RavenscarAI/WholeChip.

@@ -105,8 +105,8 @@ Full benchmark log & reproduction report: [docs/results/ne9-max-multiplier-apple
 ## Quick Start & Reproduction
 
 ```bash
-git clone https://github.com/RavenscarAI/wholechip.git
-cd wholechip
+git clone https://github.com/RavenscarAI/WholeChip.git
+cd WholeChip
 
 # Build all CLI tools & Mac app in release mode (zero third-party Swift deps!)
 swift build -c release
