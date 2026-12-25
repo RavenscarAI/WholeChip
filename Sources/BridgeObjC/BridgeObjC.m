@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 #import "BridgeObjC.h"
 #import <dlfcn.h>
 #import <objc/message.h>
@@ -95,6 +98,7 @@ RNBModelHandle *rnb_model_compile(
         NSString *dest = [tmp stringByAppendingPathComponent:rel];
         [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
         if (![weights[rel] writeToFile:dest options:NSDataWritingAtomic error:&fsErr]) {
+            [fm removeItemAtPath:tmp error:nil];
             if (outStatus) *outStatus = RNBStatusTempDirFailed;
             if (outError) *outError = rnb_err(fsErr, @"Failed writing weight blob");
             return NULL;

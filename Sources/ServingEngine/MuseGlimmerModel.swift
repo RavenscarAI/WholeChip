@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Bridge
 import Foundation
 import HybridEngine
@@ -127,11 +130,11 @@ public struct MuseGlimmerConfig: Codable, Sendable {
     )
 }
 
-/// GPU-resident mixed-precision Muse Glimmer 1.5 (30B) Causal Verifier Engine with:
-/// - Exact `[Local, Local, Local, Global]` 52-layer architecture + 16:1 GQA + Gated Attention + Local-Only RoPE (500k)
-/// - Ring-buffer sliding-window KV cache (39 layers capped at W=2048 -> <120 MB KV cache total!)
-/// - Zero-copy `IOSurface` <-> `MTLBuffer` hidden-state tap for the ANE DFlash-2 parallel drafter
-/// - Native sharded MLX/HuggingFace `.safetensors` loader that automatically strips `vision_tower`
+/// GPU-resident mixed-precision Muse Glimmer 1.5 (30B) architectural & bandwidth verifier engine:
+/// - `[Local, Local, Local, Global]` 52-layer architecture + 16:1 GQA + Gated Attention + Local-Only RoPE (500k)
+/// - Ring-buffer sliding-window KV cache (39 layers capped at W=2048 -> <120 MB KV cache total)
+/// - Zero-copy `IOSurface` <-> `MTLBuffer` hidden-state tap for the ANE draft simulator
+/// - Header-only sharded MLX/HuggingFace `.safetensors` inspector (real weight loading is not yet implemented in Swift)
 public final class MuseGlimmerModel: @unchecked Sendable {
     public let config: MuseGlimmerConfig
     public let ops: QuantizedMetalOps
@@ -483,10 +486,10 @@ public final class MuseGlimmerModel: @unchecked Sendable {
         }
     }
 
-    // MARK: - Real Sharded MLX / HuggingFace Safetensors Loader (Auto-Strips Vision Encoder!)
+    // MARK: - Sharded MLX / HuggingFace Safetensors Header Inspector (Header-Only, Zero Payload Copy)
 
-    /// Loads real quantized MLX checkpoints (`config.json` + `model.safetensors.index.json` / `model.safetensors`),
-    /// automatically skipping `vision_tower.*` / `perception_encoder.*` tensors so a 16 GB Mac never loads the 1.8B ViT!
+    /// Inspects `config.json` and `.safetensors` headers (counting text vs `vision_tower`/`perception_encoder` tensors
+    /// without reading tensor payloads into memory). Note: real MLX weight loading into `MuseGlimmerModel` is not yet implemented.
     public static func inspectMLXCheckpoint(directory: URL) throws -> (config: MuseGlimmerConfig, textTensorCount: Int, strippedVisionCount: Int, totalTextBytes: Int) {
         let cfgURL = directory.appendingPathComponent("config.json")
         let cfgData = try Data(contentsOf: cfgURL)
@@ -525,13 +528,13 @@ public final class MuseGlimmerModel: @unchecked Sendable {
         var visionCount = 0
         var textBytes = 0
         for shard in shardFiles {
-            let (tensors, _) = try SafetensorsIO.read(from: shard)
-            for (name, t) in tensors {
+            let (entries, _) = try SafetensorsIO.readHeader(from: shard)
+            for (name, entry) in entries {
                 if name.contains("vision") || name.contains("perception") || name.contains("mm_projector") {
                     visionCount += 1
                 } else {
                     textCount += 1
-                    textBytes += t.data.count
+                    textBytes += entry.byteCount
                 }
             }
         }

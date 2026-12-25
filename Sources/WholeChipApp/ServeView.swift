@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Charts
 import SwiftUI
 
@@ -9,21 +12,21 @@ struct ServeView: View {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Whole-Chip Speculative Serving")
+                        Text("Speculative Serving Simulator")
                             .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(WholeChipTheme.ink)
-                        Text("Pure-Swift ANE Draft + Metal 4.1 NAX Parallel Verifier (100% lossless greedy parity)")
+                        Text("Synthetic-weight architecture & bandwidth benchmarks measuring Metal verifier + ANE timing (not real text generation).")
                             .font(.caption)
                             .foregroundStyle(WholeChipTheme.muted)
                     }
                     Spacer()
-                    Button(state.serveRunning ? "Running..." : "Run 0.6B Benchmark") {
+                    Button(state.serveRunning ? "Running..." : "Run 0.6B Sim") {
                         state.runSpeculativeBenchmark()
                     }
                     .buttonStyle(SlateButtonStyle())
                     .fixedSize()
                     .disabled(state.serveRunning)
-                    Button(state.serveRunning ? "Running..." : "Run Muse 30B Arch Bench") {
+                    Button(state.serveRunning ? "Running..." : "Run 30B-Shape Sim") {
                         state.runMuse30BBenchmark()
                     }
                     .buttonStyle(GoldButtonStyle())
@@ -74,9 +77,9 @@ struct ServeView: View {
                         accent: WholeChipTheme.gold
                     )
                     TelemetryCard(
-                        title: "Greedy Parity",
-                        value: state.serveParityOK.map { $0 ? "100% MATCH" : "MISMATCH" } ?? "—",
-                        subtitle: "Token-for-token exact",
+                        title: "Verifier Check",
+                        value: state.serveParityOK.map { $0 ? "VERIFIED" : "MISMATCH" } ?? "—",
+                        subtitle: "Batched verify == solo (synthetic)",
                         accent: WholeChipTheme.violet
                     )
                 }

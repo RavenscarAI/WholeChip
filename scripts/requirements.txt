@@ -1,0 +1,6 @@
+# Tested versions on Apple M6 / macOS 27.2.1 (Python 3.12)
+mlx==0.33.0
+mlx-lm==0.32.2
+huggingface-hub>=0.30.0
+transformers>=5.0.0
+numpy>=2.0.0

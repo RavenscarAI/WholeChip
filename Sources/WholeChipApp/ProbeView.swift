@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Charts
 import SwiftUI
 
@@ -12,13 +15,17 @@ struct ProbeView: View {
                         Text("Hardware Probe & Whole-Chip Silicon")
                             .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(WholeChipTheme.ink)
-                        Text("Measured directly on this Mac — mixed-precision aggregate TFLOPS & ANE Door 1/2 verification.")
+                        Text(state.probeReportSource ?? "Load a saved probe JSON or click \"Run Live Probe\" to measure directly on this Mac.")
                             .font(.caption)
                             .foregroundStyle(WholeChipTheme.muted)
                     }
                     Spacer()
+                    Button(state.probeRunning ? "Probing..." : "Run Live Probe") { state.runLiveProbe() }
+                        .buttonStyle(GoldButtonStyle())
+                        .disabled(state.probeRunning)
                     Button("Reload Reports") { state.loadLocalReports() }
                         .buttonStyle(SlateButtonStyle())
+                        .disabled(state.probeRunning)
                 }
 
                 if let wc = state.wholeChipReport {
@@ -92,6 +99,16 @@ struct ProbeView: View {
                                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                         .foregroundStyle(WholeChipTheme.violet)
                                 }
+                            if let f16 = wc.medianFP16NAXSolo {
+                                BarMark(x: .value("Config", "NAX FP16"), y: .value("TFLOPS", f16))
+                                    .foregroundStyle(WholeChipTheme.steel.opacity(0.75))
+                                    .cornerRadius(5)
+                                    .annotation(position: .top) {
+                                        Text(String(format: "%.1f", f16))
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(WholeChipTheme.steel)
+                                    }
+                            }
                             if let fSolo = wc.medianFP8NAXSolo {
                                 BarMark(x: .value("Config", "FP8 NAX"), y: .value("TFLOPS", fSolo))
                                     .foregroundStyle(WholeChipTheme.gold.opacity(0.75))

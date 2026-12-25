@@ -1,0 +1,3 @@
+Inspected MLX Checkpoint: Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text
+  Shape: 52L, D=6656, Q=32, KV=2, hidden=19968, V=202048
+  Text tensors: 1463 (7.50 GB) | Stripped vision tensors: 0

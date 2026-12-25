@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import AppKit
 import SwiftUI
 
@@ -22,7 +25,7 @@ struct ChatView: View {
                     Text("Muse Glimmer 1.5 (30B)")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(WholeChipTheme.ink)
-                    Text("Real 30B Weights · DFlash-2 Parallel Speculative Streaming · 64 MB Metal Cache Cap")
+                    Text("Python MLX + mlx-lm · NetProjects 2-bit TCQ + DFlash-2 · 64 MB Metal Cache Cap")
                         .font(.caption)
                         .foregroundStyle(WholeChipTheme.muted)
                         .lineLimit(1)
@@ -100,11 +103,11 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         if state.chatMessages.isEmpty {
-                            ObsidianCard("Local 30B Frontier Chat") {
-                                Text("Run Meta Muse Glimmer 1.5 (30B) locally on 16 GB Apple Silicon with zero swap.")
+                            ObsidianCard("Local 30B Chat (MLX + DFlash-2)") {
+                                Text("Run Meta's Muse Glimmer 1.5 (30B) locally via NetProjects' 2-bit LayerFit™ TCQ build on 16 GB Apple Silicon.")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(WholeChipTheme.ink)
-                                Text("Click \"Start Muse 30B\" above (~5s load). Instant mode streams visible tokens in <0.5s with zero hidden thinking delay; switch Think to Low/Med/High for step-by-step reasoning traces.")
+                                Text("Click \"Start Muse 30B\" above (~5–15s load). Powered by Python MLX + mlx-lm with WholeChip's macOS 27.2 NAX fix, 64 MB cache cap, and adaptive DFlash-2 runner. WholeChip is not affiliated with Apple Inc., Meta, or NetProjects.")
                                     .font(.callout)
                                     .foregroundStyle(WholeChipTheme.muted)
                                 HStack(spacing: 8) {

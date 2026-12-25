@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Accelerate
 import Engine
 import Foundation
@@ -15,9 +18,9 @@ public final class MetalGPUTransformer: @unchecked Sendable {
     public let device: MTLDevice
     private let queue: MTLCommandQueue
 
-    /// Returns true if the current Apple Silicon GPU supports Metal 4.1 Hardware FP8 E4M3 NAX matmul2d (e.g. Apple M6).
-    public static func supportsHardwareFP8() -> Bool {
+    private static let hardwareFP8Cache: Bool = {
         guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue(),
               let ver41 = MTLLanguageVersion(rawValue: 0x40001)
         else { return false }
         let opts = MTLCompileOptions()
@@ -29,17 +32,71 @@ public final class MetalGPUTransformer: @unchecked Sendable {
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
         using namespace metal;
         using namespace mpp::tensor_ops;
-        kernel void p(device uchar* a [[buffer(0)]], device uchar* b [[buffer(1)]], device half* c [[buffer(2)]]) {
-            auto A = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(64, 64));
-            auto B = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(64, 64));
-            auto C = tensor<device half, dextents<int32_t, 2>, tensor_inline>(c, dextents<int32_t, 2>(64, 64));
-            constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply);
+        kernel void p_fp8(device uchar* a [[buffer(0)]], device uchar* b [[buffer(1)]], device half* c [[buffer(2)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+            auto A = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(1024, 1024));
+            auto B = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(1024, 1024));
+            auto C = tensor<device half, dextents<int32_t, 2>, tensor_inline>(c, dextents<int32_t, 2>(1024, 1024));
+            constexpr auto desc = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, true, true);
             matmul2d<desc, execution_simdgroups<4>> op;
-            auto mA = A.slice(0, 0); auto mB = B.slice(0, 0); auto mC = C.slice(0, 0);
+            auto mA = A.template slice<dynamic_extent, 64>(0, int(tgid.y) * 64);
+            auto mB = B.template slice<dynamic_extent, 128>(0, int(tgid.x) * 128);
+            auto mC = C.template slice<128, 64>(int(tgid.x) * 128, int(tgid.y) * 64);
+            op.run(mA, mB, mC);
+        }
+        kernel void p_fp16(device half* a [[buffer(0)]], device half* b [[buffer(1)]], device half* c [[buffer(2)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+            auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(a, dextents<int32_t, 2>(1024, 1024));
+            auto B = tensor<device half, dextents<int32_t, 2>, tensor_inline>(b, dextents<int32_t, 2>(1024, 1024));
+            auto C = tensor<device half, dextents<int32_t, 2>, tensor_inline>(c, dextents<int32_t, 2>(1024, 1024));
+            constexpr auto desc = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, true, true);
+            matmul2d<desc, execution_simdgroups<4>> op;
+            auto mA = A.template slice<dynamic_extent, 64>(0, int(tgid.y) * 64);
+            auto mB = B.template slice<dynamic_extent, 128>(0, int(tgid.x) * 128);
+            auto mC = C.template slice<128, 64>(int(tgid.x) * 128, int(tgid.y) * 64);
             op.run(mA, mB, mC);
         }
         """
-        return (try? dev.makeLibrary(source: probe, options: opts)) != nil
+        guard let lib = try? dev.makeLibrary(source: probe, options: opts),
+              let f8 = lib.makeFunction(name: "p_fp8"),
+              let f16 = lib.makeFunction(name: "p_fp16"),
+              let p8 = try? dev.makeComputePipelineState(function: f8),
+              let p16 = try? dev.makeComputePipelineState(function: f16),
+              let a = dev.makeBuffer(length: 1024 * 1024 * 2, options: .storageModeShared),
+              let b = dev.makeBuffer(length: 1024 * 1024 * 2, options: .storageModeShared),
+              let c = dev.makeBuffer(length: 1024 * 1024 * 2, options: .storageModeShared)
+        else { return false }
+        memset(a.contents(), 0x38, a.length)
+        memset(b.contents(), 0x38, b.length)
+        let grid = MTLSize(width: 1024 / 128, height: 1024 / 64, depth: 1)
+        let tg = MTLSize(width: 128, height: 1, depth: 1)
+        func measure(_ pipe: MTLComputePipelineState) -> Double {
+            // 1 warmup + 6 timed dispatches in a single command buffer
+            if let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(pipe)
+                enc.setBuffer(a, offset: 0, index: 0); enc.setBuffer(b, offset: 0, index: 1); enc.setBuffer(c, offset: 0, index: 2)
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            if let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(pipe)
+                enc.setBuffer(a, offset: 0, index: 0); enc.setBuffer(b, offset: 0, index: 1); enc.setBuffer(c, offset: 0, index: 2)
+                for _ in 0..<6 { enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg) }
+                enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                if cb.error != nil { return .infinity }
+            }
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        let t16 = measure(p16)
+        let t8 = measure(p8)
+        // Require measurable hardware acceleration (>1.15x over FP16 matmul2d) so GPUs that emulate FP8 (e.g. M4) stay on FP16.
+        return t8.isFinite && t16.isFinite && t8 > 0 && (t16 / t8) >= 1.15
+    }()
+
+    /// Returns true if the current Apple Silicon GPU both compiles Metal 4.1 FP8 E4M3 `matmul2d` AND
+    /// accelerates it measurably faster (`>= 1.15x`) than identical FP16 `matmul2d` (preventing slow
+    /// emulated FP8 fallback on pre-M5 GPUs).
+    public static func supportsHardwareFP8() -> Bool {
+        hardwareFP8Cache
     }
 
     // Compiled MSL compute pipelines
@@ -1003,6 +1060,106 @@ public final class MetalGPUTransformer: @unchecked Sendable {
             nonFiniteFlag: try allocZeroF32(4)
         )
         syncWeights(w)
+    }
+
+    /// Exports GPU-resident AdamW `(m, v)` moment buffers for exact checkpoint resume.
+    public func exportAdamMoments() -> [SafetensorsTensor] {
+        guard let st = gpuAdam else { return [] }
+        let d = config.dim, h = config.hidden, v = config.vocabSize
+        let mvDType: SafetensorsDType = useFP8 ? .bf16 : .f32
+        let mvElemBytes = mvDType.byteWidth
+        func pack(_ name: String, _ buf: MTLBuffer, shape: [Int], dtype: SafetensorsDType) -> SafetensorsTensor {
+            let byteCount = shape.reduce(1, *) * dtype.byteWidth
+            let data = Data(bytes: buf.contents(), count: byteCount)
+            return SafetensorsTensor(name: name, dtype: dtype, shape: shape, data: data)
+        }
+        var out: [SafetensorsTensor] = [
+            pack("embed.m", st.embedM, shape: [v, d], dtype: mvDType),
+            pack("embed.v", st.embedV, shape: [v, d], dtype: mvDType),
+            pack("final_gamma.m", st.finalGammaM, shape: [d], dtype: .f32),
+            pack("final_gamma.v", st.finalGammaV, shape: [d], dtype: .f32),
+            pack("lm_head.m", st.lmHeadM, shape: [v, d], dtype: mvDType),
+            pack("lm_head.v", st.lmHeadV, shape: [v, d], dtype: mvDType),
+        ]
+        _ = mvElemBytes
+        for l in 0..<config.numLayers {
+            let sl = st.layers[l]
+            out.append(pack("L\(l).gamma_attn.m", sl.gaM, shape: [d], dtype: .f32))
+            out.append(pack("L\(l).gamma_attn.v", sl.gaV, shape: [d], dtype: .f32))
+            out.append(pack("L\(l).wq.m", sl.wqM, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wq.v", sl.wqV, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wk.m", sl.wkM, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wk.v", sl.wkV, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wv.m", sl.wvM, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wv.v", sl.wvV, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wo.m", sl.woM, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).wo.v", sl.woV, shape: [d, d], dtype: mvDType))
+            out.append(pack("L\(l).gamma_ffn.m", sl.gfM, shape: [d], dtype: .f32))
+            out.append(pack("L\(l).gamma_ffn.v", sl.gfV, shape: [d], dtype: .f32))
+            out.append(pack("L\(l).w1.m", sl.w1M, shape: [h, d], dtype: mvDType))
+            out.append(pack("L\(l).w1.v", sl.w1V, shape: [h, d], dtype: mvDType))
+            out.append(pack("L\(l).w3.m", sl.w3M, shape: [h, d], dtype: mvDType))
+            out.append(pack("L\(l).w3.v", sl.w3V, shape: [h, d], dtype: mvDType))
+            out.append(pack("L\(l).w2.m", sl.w2M, shape: [d, h], dtype: mvDType))
+            out.append(pack("L\(l).w2.v", sl.w2V, shape: [d, h], dtype: mvDType))
+        }
+        return out
+    }
+
+    /// Restores GPU-resident AdamW `(m, v)` moment buffers from checkpoint tensors (converting F32 <-> BF16 if needed).
+    public func importAdamMoments(_ tensors: [String: SafetensorsTensor]) throws {
+        guard let st = gpuAdam else { return }
+        let mvDType: SafetensorsDType = useFP8 ? .bf16 : .f32
+        func load(_ name: String, into buf: MTLBuffer, targetDType: SafetensorsDType) throws {
+            guard let t = tensors[name] else { throw SafetensorsError.tensorNotFound(name) }
+            if t.dtype == targetDType {
+                t.data.withUnsafeBytes { raw in
+                    buf.contents().copyMemory(from: raw.baseAddress!, byteCount: min(buf.length, t.data.count))
+                }
+                return
+            }
+            let vals = try t.asFloat32()
+            if targetDType == .f32 {
+                writeFP32(vals, to: buf)
+            } else {
+                let dst = buf.contents().bindMemory(to: UInt16.self, capacity: vals.count)
+                for i in 0..<vals.count {
+                    let bits = vals[i].bitPattern
+                    if (bits & 0x7F80_0000) == 0x7F80_0000 {
+                        dst[i] = UInt16(bits >> 16) | ((bits & 0x007F_FFFF) != 0 ? 0x0040 : 0)
+                    } else {
+                        dst[i] = UInt16((bits &+ 0x7FFF &+ ((bits >> 16) & 1)) >> 16)
+                    }
+                }
+            }
+        }
+        try load("embed.m", into: st.embedM, targetDType: mvDType)
+        try load("embed.v", into: st.embedV, targetDType: mvDType)
+        try load("final_gamma.m", into: st.finalGammaM, targetDType: .f32)
+        try load("final_gamma.v", into: st.finalGammaV, targetDType: .f32)
+        try load("lm_head.m", into: st.lmHeadM, targetDType: mvDType)
+        try load("lm_head.v", into: st.lmHeadV, targetDType: mvDType)
+        for l in 0..<config.numLayers {
+            let sl = st.layers[l]
+            try load("L\(l).gamma_attn.m", into: sl.gaM, targetDType: .f32)
+            try load("L\(l).gamma_attn.v", into: sl.gaV, targetDType: .f32)
+            try load("L\(l).wq.m", into: sl.wqM, targetDType: mvDType)
+            try load("L\(l).wq.v", into: sl.wqV, targetDType: mvDType)
+            try load("L\(l).wk.m", into: sl.wkM, targetDType: mvDType)
+            try load("L\(l).wk.v", into: sl.wkV, targetDType: mvDType)
+            try load("L\(l).wv.m", into: sl.wvM, targetDType: mvDType)
+            try load("L\(l).wv.v", into: sl.wvV, targetDType: mvDType)
+            try load("L\(l).wo.m", into: sl.woM, targetDType: mvDType)
+            try load("L\(l).wo.v", into: sl.woV, targetDType: mvDType)
+            try load("L\(l).gamma_ffn.m", into: sl.gfM, targetDType: .f32)
+            try load("L\(l).gamma_ffn.v", into: sl.gfV, targetDType: .f32)
+            try load("L\(l).w1.m", into: sl.w1M, targetDType: mvDType)
+            try load("L\(l).w1.v", into: sl.w1V, targetDType: mvDType)
+            try load("L\(l).w3.m", into: sl.w3M, targetDType: mvDType)
+            try load("L\(l).w3.v", into: sl.w3V, targetDType: mvDType)
+            try load("L\(l).w2.m", into: sl.w2M, targetDType: mvDType)
+            try load("L\(l).w2.v", into: sl.w2V, targetDType: mvDType)
+        }
     }
 
     /// Exports GPU-resident fp32 master weights back to `FullLMWeights` (only needed on checkpoint/drift/end).
@@ -2238,6 +2395,124 @@ public final class MetalGPUTransformer: @unchecked Sendable {
             vImageConvert_Planar16FtoPlanarF(&sBuf, &dBuf, 0)
         }
         return out
+    }
+
+    /// Forward-only cross-entropy loss on Metal GPU (no backward pass, no weight updates, no logits CPU readback).
+    public func forwardCrossEntropyLoss(inputs: [Int], targets: [Int]) throws -> Float {
+        ensureFP16WeightsSynced()
+        let t = batchSize * config.seq
+        let d = config.dim, h = config.hidden, v = config.vocabSize
+        guard inputs.count == t && targets.count == t else {
+            throw EngineError.invalidInput(detail: "Expected \(t) tokens, got \(inputs.count)/\(targets.count)")
+        }
+        let tokPtr = bufTokens.contents().bindMemory(to: UInt32.self, capacity: t)
+        let tgtPtr = bufTargets.contents().bindMemory(to: UInt32.self, capacity: t)
+        for i in 0..<t {
+            tokPtr[i] = UInt32(inputs[i])
+            tgtPtr[i] = UInt32(targets[i])
+        }
+
+        guard let cb = queue.makeCommandBuffer() else {
+            throw EngineError.invalidInput(detail: "Failed to create Metal command buffer")
+        }
+        do {
+            let enc = cb.makeComputeCommandEncoder()!
+            var dims = (UInt32(t), UInt32(d))
+            enc.setBuffer(bufTokens, offset: 0, index: 0)
+            enc.setBuffer(wEmbed, offset: 0, index: 1)
+            enc.setBuffer(layerBufs[0].x, offset: 0, index: 2)
+            enc.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 3)
+            dispatch1D(enc, pEmbedGather, count: t * d)
+            enc.endEncoding()
+        }
+        for l in 0..<config.numLayers {
+            let lb = layerBufs[l]
+            let nextX = (l + 1 < config.numLayers) ? layerBufs[l + 1].x : bufXCur
+            do {
+                let enc = cb.makeComputeCommandEncoder()!
+                encodeRMSFwd(enc, x: lb.x, gamma: lb.gammaAttn, out: lb.xn1, invRms: lb.invRms1, t: t, d: d)
+                enc.endEncoding()
+            }
+            let mXn1 = mat(lb.xn1, rows: t, cols: d)
+            let qkvPlaneBytes = t * d * 2
+            let hPlaneBytes = t * h * 2
+            if useFlashHD64 {
+                mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn1, rightMatrix: mat(lb.wq, rows: d, cols: d), resultMatrix: mat(lb.qkv, offset: 0, rows: t, cols: d))
+                mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn1, rightMatrix: mat(lb.wk, rows: d, cols: d), resultMatrix: mat(lb.qkv, offset: qkvPlaneBytes, rows: t, cols: d))
+                mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn1, rightMatrix: mat(lb.wv, rows: d, cols: d), resultMatrix: mat(lb.qkv, offset: 2 * qkvPlaneBytes, rows: t, cols: d))
+                let enc = cb.makeComputeCommandEncoder()!
+                encodeFlashAttentionForward(enc, q: lb.qkv, qOff: 0, k: lb.qkv, kOff: qkvPlaneBytes, v: lb.qkv, vOff: 2 * qkvPlaneBytes, out: lb.attnOut, lse: lb.lse)
+                enc.endEncoding()
+            } else {
+                mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn1, rightMatrix: mat(lb.wq, rows: d, cols: d), resultMatrix: mat(bufQBH, rows: t, cols: d))
+                mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn1, rightMatrix: mat(lb.wk, rows: d, cols: d), resultMatrix: mat(bufKBH, rows: t, cols: d))
+                mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn1, rightMatrix: mat(lb.wv, rows: d, cols: d), resultMatrix: mat(bufVBH, rows: t, cols: d))
+                encodeBatchedAttentionForward(cb: cb, qRaw: bufQBH, kRaw: bufKBH, vRaw: bufVBH, qBH: lb.qkv, qOff: 0, kBH: lb.qkv, kOff: qkvPlaneBytes, vBH: lb.qkv, vOff: 2 * qkvPlaneBytes, probs: lb.probs, out: lb.attnOut)
+            }
+            mmDD_Fwd.encode(commandBuffer: cb, leftMatrix: mat(lb.attnOut, rows: t, cols: d), rightMatrix: mat(lb.wo, rows: d, cols: d), resultMatrix: mat(bufTmpD, rows: t, cols: d))
+            do {
+                let enc = cb.makeComputeCommandEncoder()!
+                var n = UInt32(t * d)
+                enc.setBuffer(lb.x, offset: 0, index: 0)
+                enc.setBuffer(bufTmpD, offset: 0, index: 1)
+                enc.setBuffer(lb.x2, offset: 0, index: 2)
+                enc.setBytes(&n, length: 4, index: 3)
+                dispatch1D(enc, pAdd2, count: (t * d) / 4)
+                encodeRMSFwd(enc, x: lb.x2, gamma: lb.gammaFFN, out: lb.xn2, invRms: lb.invRms2, t: t, d: d)
+                enc.endEncoding()
+            }
+            let mXn2 = mat(lb.xn2, rows: t, cols: d)
+            mmHD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn2, rightMatrix: mat(lb.w1, rows: h, cols: d), resultMatrix: mat(lb.h13, offset: 0, rows: t, cols: h))
+            mmHD_Fwd.encode(commandBuffer: cb, leftMatrix: mXn2, rightMatrix: mat(lb.w3, rows: h, cols: d), resultMatrix: mat(lb.h13, offset: hPlaneBytes, rows: t, cols: h))
+            do {
+                let enc = cb.makeComputeCommandEncoder()!
+                var n = UInt32(t * h)
+                enc.setBuffer(lb.h13, offset: 0, index: 0)
+                enc.setBuffer(lb.h13, offset: hPlaneBytes, index: 1)
+                enc.setBuffer(lb.gate, offset: 0, index: 2)
+                enc.setBytes(&n, length: 4, index: 3)
+                dispatch1D(enc, pSwiGLUFwd, count: (t * h) / 4)
+                enc.endEncoding()
+            }
+            mmDH_Fwd.encode(commandBuffer: cb, leftMatrix: mat(lb.gate, rows: t, cols: h), rightMatrix: mat(lb.w2, rows: d, cols: h), resultMatrix: mat(bufTmpD, rows: t, cols: d))
+            do {
+                let enc = cb.makeComputeCommandEncoder()!
+                var n = UInt32(t * d)
+                enc.setBuffer(lb.x2, offset: 0, index: 0)
+                enc.setBuffer(bufTmpD, offset: 0, index: 1)
+                enc.setBuffer(nextX, offset: 0, index: 2)
+                enc.setBytes(&n, length: 4, index: 3)
+                dispatch1D(enc, pAdd2, count: (t * d) / 4)
+                enc.endEncoding()
+            }
+        }
+        do {
+            let enc = cb.makeComputeCommandEncoder()!
+            encodeRMSFwd(enc, x: bufXCur, gamma: wFinalGamma, out: bufXNorm, invRms: bufInvRmsFinal, t: t, d: d)
+            enc.endEncoding()
+        }
+        mmHead_Fwd.encode(commandBuffer: cb, leftMatrix: mat(bufXNorm, rows: t, cols: d), rightMatrix: mat(wLMHead, rows: v, cols: d), resultMatrix: mat(bufLogits, rows: t, cols: v))
+        do {
+            let enc = cb.makeComputeCommandEncoder()!
+            var params = (UInt32(t), UInt32(v))
+            enc.setComputePipelineState(pCELossGrad)
+            enc.setBuffer(bufLogits, offset: 0, index: 0)
+            enc.setBuffer(bufTargets, offset: 0, index: 1)
+            enc.setBuffer(bufLosses, offset: 0, index: 2)
+            enc.setBuffer(bufDLogits, offset: 0, index: 3)
+            enc.setBytes(&params, length: MemoryLayout.size(ofValue: params), index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: t, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.endEncoding()
+        }
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let err = cb.error {
+            throw EngineError.invalidInput(detail: "Metal validation forward error: \(err.localizedDescription)")
+        }
+        let lossPtr = bufLosses.contents().bindMemory(to: Float.self, capacity: t)
+        var sum: Double = 0
+        for i in 0..<t { sum += Double(lossPtr[i]) }
+        return Float(sum / Double(t))
     }
 
     // MARK: - Runtime-compiled MSL shaders (written from scratch)

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Engine
 import Foundation
 import HybridEngine
@@ -11,20 +14,82 @@ final class HybridEngineTests: XCTestCase {
 
         let a: [Float] = [1.5, -2.25, 3.0, 0.125, -0.5, 4.0]
         let b: [Float] = [0.25, -1.0, 2.0, 3.5]
+        let u32Vals: [UInt32] = [0x12345678, 0xCAFEBABE]
+        let u32Data = u32Vals.withUnsafeBytes { Data($0) }
         try SafetensorsIO.write(
             tensors: [
                 .fromFloat32(name: "layer.weight_f32", shape: [2, 3], values: a),
                 .fromFloat16(name: "layer.weight_f16", shape: [2, 2], values: b),
+                SafetensorsTensor(name: "layer.packed_u32", dtype: .u32, shape: [2], data: u32Data),
             ],
             metadata: ["author": "ravenscar"],
             to: tmp
         )
+
+        let (hdr, hdrMeta) = try SafetensorsIO.readHeader(from: tmp)
+        XCTAssertEqual(hdrMeta["author"], "ravenscar")
+        XCTAssertEqual(hdr["layer.packed_u32"]?.dtype, .u32)
+        XCTAssertEqual(hdr["layer.packed_u32"]?.byteCount, 8)
 
         let (loaded, meta) = try SafetensorsIO.read(from: tmp)
         XCTAssertEqual(meta["author"], "ravenscar")
         XCTAssertEqual(try loaded["layer.weight_f32"]?.asFloat32(), a)
         XCTAssertEqual(try loaded["layer.weight_f16"]?.asFloat32(), b)
         XCTAssertEqual(loaded["layer.weight_f32"]?.shape, [2, 3])
+        XCTAssertEqual(loaded["layer.packed_u32"]?.dtype, .u32)
+    }
+
+    func testDatasetNonOverlappingBatchStride() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wc-ds-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        var toks = [UInt16](repeating: 0, count: 4096)
+        for i in 0..<toks.count { toks[i] = UInt16(i) }
+        try toks.withUnsafeBytes { try Data($0).write(to: tmp) }
+
+        let ds = try TokenDataset(path: tmp.path, format: .uint16Tokens)
+        let seqsPerStep = 32
+        let s0Last = ds.batch(step: 0, microBatchIndex: seqsPerStep - 1, seq: 16, sequencesPerStep: seqsPerStep)
+        let s1First = ds.batch(step: 1, microBatchIndex: 0, seq: 16, sequencesPerStep: seqsPerStep)
+        // Step 1's first token must immediately follow Step 0's last sequence (zero overlap!)
+        XCTAssertEqual(s0Last.inputs.last! + 1, s1First.inputs.first!)
+    }
+
+    func testCheckpointResumePreservesOptimizerMomentsAndLastLoss() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wc-ckpt-\(UUID().uuidString)")
+        let dsPath = FileManager.default.temporaryDirectory.appendingPathComponent("wc-ckpt-ds-\(UUID().uuidString).txt")
+        defer {
+            try? FileManager.default.removeItem(at: tmpDir)
+            try? FileManager.default.removeItem(at: dsPath)
+        }
+        try String(repeating: "WholeChip Metal 4.1 FP8 checkpoint resume verification test text. ", count: 80)
+            .write(to: dsPath, atomically: true, encoding: .utf8)
+        let ds = try TokenDataset(path: dsPath.path, format: .byteLevel)
+        let cfg = LMModelConfig(name: "Ckpt1L", numLayers: 1, dim: 32, heads: 4, hidden: 64, seq: 16, vocabSize: 256)
+
+        // Run A: 6 uninterrupted steps
+        let continuous = try WholeChipTrainer(
+            options: WholeChipTrainOptions(mode: .gpu, config: cfg, steps: 6, gpuBatchSize: 2, gpuMicroBatches: 1, learningRate: 1e-3, driftCheckEvery: 0, checkpointEvery: 0),
+            dataset: ds
+        )
+        let sumCont = try continuous.run()
+
+        // Run B: 3 steps -> save -> resume for 3 steps
+        let part1 = try WholeChipTrainer(
+            options: WholeChipTrainOptions(mode: .gpu, config: cfg, steps: 3, gpuBatchSize: 2, gpuMicroBatches: 1, learningRate: 1e-3, driftCheckEvery: 0, checkpointEvery: 3, checkpointDir: tmpDir.path),
+            dataset: ds
+        )
+        let sum1 = try part1.run()
+        let stateData = try Data(contentsOf: tmpDir.appendingPathComponent("state.json"))
+        let savedState = try JSONDecoder().decode(CheckpointState.self, from: stateData)
+        XCTAssertEqual(savedState.lastLoss, sum1.finalLoss, accuracy: 1e-6)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("optimizer.safetensors").path))
+
+        let part2 = try WholeChipTrainer(
+            options: WholeChipTrainOptions(mode: .gpu, config: cfg, steps: 3, gpuBatchSize: 2, gpuMicroBatches: 1, learningRate: 1e-3, driftCheckEvery: 0, checkpointEvery: 0, checkpointDir: tmpDir.path, resume: true),
+            dataset: ds
+        )
+        let sum2 = try part2.run()
+        XCTAssertEqual(sum2.finalLoss, sumCont.finalLoss, accuracy: 2e-3)
     }
 
     func testQuantized4BitMatrixCompressionAndAccuracy() {
@@ -129,40 +194,52 @@ final class HybridEngineTests: XCTestCase {
         let in1 = (0..<cfg.seq).map { ($0 * 5 + 7) % cfg.vocabSize }
         let tgt1 = (0..<cfg.seq).map { ($0 * 5 + 8) % cfg.vocabSize }
 
-        // Path A: CPU readback + CPU AdamW over 2 micro-batches
+        // Path A: CPU readback + CPU AdamW over 3 multi-step updates (tests beta2 parity too!)
         let gpuCPU = try MetalGPUTransformer(config: cfg, batchSize: 1)
-        gpuCPU.syncWeights(initW)
-        let (_, g0) = try gpuCPU.forwardBackwardBatch(inputs: in0, targets: tgt0)
-        let (_, g1) = try gpuCPU.forwardBackwardBatch(inputs: in1, targets: tgt1)
-        var avgG = FullLMWeights.zeros(numLayers: 1, shape: cfg.blockShape, vocabSize: cfg.vocabSize)
-        avgG.accumulate(g0, scale: 0.5)
-        avgG.accumulate(g1, scale: 0.5)
         var cpuW = initW
         var opt = AdamWOptimizer(learningRate: 1e-3, weightDecay: 0.01)
-        opt.nextStep()
         var sW2 = AdamTensorState(count: cpuW.layers[0].w2.count)
         var sLM = AdamTensorState(count: cpuW.lmHead.count)
-        try opt.update(param: &cpuW.layers[0].w2, scaledGrad: avgG.layers[0].w2, state: &sW2, name: "w2")
-        try opt.update(param: &cpuW.lmHead, scaledGrad: avgG.lmHead, state: &sLM, name: "lmHead")
 
-        // Path B: GPU-resident accumulation + GPU AdamW
+        // Path B: GPU-resident accumulation + GPU AdamW over 3 multi-step updates
         let gpuRes = try MetalGPUTransformer(config: cfg, batchSize: 1)
         try gpuRes.enableGPUAdamW(from: initW)
-        _ = try gpuRes.forwardBackwardAccumulate(inputs: in0, targets: tgt0, accumulate: false)
-        _ = try gpuRes.forwardBackwardAccumulate(inputs: in1, targets: tgt1, accumulate: true)
-        try gpuRes.applyGPUAdamW(gradScale: 0.5, lr: 1e-3, weightDecay: 0.01, step: 1)
+
+        for step in 1...3 {
+            gpuCPU.syncWeights(cpuW)
+            let (_, g0) = try gpuCPU.forwardBackwardBatch(inputs: in0, targets: tgt0)
+            let (_, g1) = try gpuCPU.forwardBackwardBatch(inputs: in1, targets: tgt1)
+            var avgG = FullLMWeights.zeros(numLayers: 1, shape: cfg.blockShape, vocabSize: cfg.vocabSize)
+            avgG.accumulate(g0, scale: 0.5)
+            avgG.accumulate(g1, scale: 0.5)
+            opt.nextStep()
+            try opt.update(param: &cpuW.layers[0].w2, scaledGrad: avgG.layers[0].w2, state: &sW2, name: "w2")
+            try opt.update(param: &cpuW.lmHead, scaledGrad: avgG.lmHead, state: &sLM, name: "lmHead")
+
+            _ = try gpuRes.forwardBackwardAccumulate(inputs: in0, targets: tgt0, accumulate: false)
+            _ = try gpuRes.forwardBackwardAccumulate(inputs: in1, targets: tgt1, accumulate: true)
+            try gpuRes.applyGPUAdamW(gradScale: 0.5, lr: 1e-3, weightDecay: 0.01, step: step)
+            // Keep non-tested layers aligned after step 1 so step 2/3 gradients on w2/lmHead compare identically
+            if step < 3 {
+                var synced = cpuW
+                gpuRes.exportMasterWeights(into: &synced)
+                synced.layers[0].w2 = cpuW.layers[0].w2
+                synced.lmHead = cpuW.lmHead
+                cpuW = synced
+            }
+        }
         var resW = initW
         gpuRes.exportMasterWeights(into: &resW)
 
-        XCTAssertGreaterThan(ReferenceOps.compare(actual: resW.layers[0].w2, expected: cpuW.layers[0].w2).cosineSimilarity, 0.999999)
-        XCTAssertLessThan(ReferenceOps.compare(actual: resW.layers[0].w2, expected: cpuW.layers[0].w2).maxAbsError, 1e-5)
-        XCTAssertGreaterThan(ReferenceOps.compare(actual: resW.lmHead, expected: cpuW.lmHead).cosineSimilarity, 0.999999)
+        XCTAssertGreaterThan(ReferenceOps.compare(actual: resW.layers[0].w2, expected: cpuW.layers[0].w2).cosineSimilarity, 0.99999)
+        XCTAssertLessThan(ReferenceOps.compare(actual: resW.layers[0].w2, expected: cpuW.layers[0].w2).maxAbsError, 2e-5)
+        XCTAssertGreaterThan(ReferenceOps.compare(actual: resW.lmHead, expected: cpuW.lmHead).cosineSimilarity, 0.99999)
 
-        // Rule 5: NaN gradient injection must halt GPU AdamW immediately!
+        // NaN gradient injection must halt GPU AdamW immediately.
         var poisoned = FullLMWeights.zeros(numLayers: 1, shape: cfg.blockShape, vocabSize: cfg.vocabSize)
         poisoned.layers[0].w1[0] = Float.nan
         gpuRes.addExternalGradients(poisoned, scale: 1.0)
-        XCTAssertThrowsError(try gpuRes.applyGPUAdamW(gradScale: 1.0, lr: 1e-3, weightDecay: 0.01, step: 2)) { err in
+        XCTAssertThrowsError(try gpuRes.applyGPUAdamW(gradScale: 1.0, lr: 1e-3, weightDecay: 0.01, step: 4)) { err in
             guard case EngineError.nonFiniteDetected = err else {
                 XCTFail("Expected nonFiniteDetected, got \(err)")
                 return

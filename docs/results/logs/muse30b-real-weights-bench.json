@@ -1,0 +1,101 @@
+{
+  "swap_baseline_mb": 1771.7,
+  "configs": [
+    {
+      "draft_bits": 3,
+      "active_gb_loaded": 8.89,
+      "cache_gb_loaded": 0.0,
+      "swap_before_mb": 1771.7,
+      "swap_loaded_mb": 3094.6,
+      "prompts": [
+        {
+          "prompt_name": "math",
+          "effort": "none",
+          "tokens": 106,
+          "solo_tok_s": 16.78,
+          "dflash_tok_s": 87.62,
+          "speedup": 5.22,
+          "avg_accepted": 8.08,
+          "prefill_ms": 614.4,
+          "exact_greedy_parity": true,
+          "active_gb": 8.89,
+          "swap_after_mb": 3038.6
+        },
+        {
+          "prompt_name": "code_lru",
+          "effort": "none",
+          "tokens": 512,
+          "solo_tok_s": 16.95,
+          "dflash_tok_s": 44.66,
+          "speedup": 2.64,
+          "avg_accepted": 4.44,
+          "prefill_ms": 627.8,
+          "exact_greedy_parity": false,
+          "active_gb": 8.89,
+          "swap_after_mb": 2846.6
+        },
+        {
+          "prompt_name": "explain",
+          "effort": "none",
+          "tokens": 512,
+          "solo_tok_s": 16.88,
+          "dflash_tok_s": 27.51,
+          "speedup": 1.63,
+          "avg_accepted": 2.49,
+          "prefill_ms": 658.8,
+          "exact_greedy_parity": false,
+          "active_gb": 8.89,
+          "swap_after_mb": 2782.6
+        }
+      ]
+    },
+    {
+      "draft_bits": 4,
+      "active_gb_loaded": 9.21,
+      "cache_gb_loaded": 0.0,
+      "swap_before_mb": 2782.6,
+      "swap_loaded_mb": 3776.4,
+      "prompts": [
+        {
+          "prompt_name": "math",
+          "effort": "none",
+          "tokens": 106,
+          "solo_tok_s": 17.37,
+          "dflash_tok_s": 97.62,
+          "speedup": 5.62,
+          "avg_accepted": 9.55,
+          "prefill_ms": 610.2,
+          "exact_greedy_parity": true,
+          "active_gb": 9.21,
+          "swap_after_mb": 3720.4
+        },
+        {
+          "prompt_name": "code_lru",
+          "effort": "none",
+          "tokens": 512,
+          "solo_tok_s": 17.31,
+          "dflash_tok_s": 53.05,
+          "speedup": 3.07,
+          "avg_accepted": 4.96,
+          "prefill_ms": 649.3,
+          "exact_greedy_parity": false,
+          "active_gb": 9.21,
+          "swap_after_mb": 3480.4
+        },
+        {
+          "prompt_name": "explain",
+          "effort": "none",
+          "tokens": 512,
+          "solo_tok_s": 17.34,
+          "dflash_tok_s": 29.13,
+          "speedup": 1.68,
+          "avg_accepted": 2.61,
+          "prefill_ms": 670.7,
+          "exact_greedy_parity": false,
+          "active_gb": 9.21,
+          "swap_after_mb": 3175.6
+        }
+      ]
+    }
+  ]
+}

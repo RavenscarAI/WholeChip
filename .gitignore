@@ -14,14 +14,15 @@ DerivedData/
 *.dSYM.zip
 *.dSYM
 
-# Python (should never be in repo per rule 9)
+# Python runtime artifacts (optional Python scripts live in scripts/)
 __pycache__/
 *.pyc
-.venv/
-venv/
+.venv
+venv
 
-# Large data, checkpoints, and run artifacts
+# Large data, checkpoints, models, and run artifacts
 data/
+models
 runs/
 checkpoints/
 *.bin

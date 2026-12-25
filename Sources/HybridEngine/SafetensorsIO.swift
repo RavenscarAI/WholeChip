@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Foundation
 
 public enum SafetensorsError: Error, CustomStringConvertible, Sendable {
@@ -17,19 +20,36 @@ public enum SafetensorsError: Error, CustomStringConvertible, Sendable {
 }
 
 public enum SafetensorsDType: String, Codable, Sendable {
+    case f64 = "F64"
     case f32 = "F32"
     case f16 = "F16"
     case bf16 = "BF16"
-    case u8 = "U8"
+    case i64 = "I64"
+    case u64 = "U64"
     case i32 = "I32"
+    case u32 = "U32"
+    case i16 = "I16"
+    case u16 = "U16"
+    case i8 = "I8"
+    case u8 = "U8"
 
     public var byteWidth: Int {
         switch self {
-        case .f32, .i32: return 4
-        case .f16, .bf16: return 2
-        case .u8: return 1
+        case .f64, .i64, .u64: return 8
+        case .f32, .i32, .u32: return 4
+        case .f16, .bf16, .i16, .u16: return 2
+        case .i8, .u8: return 1
         }
     }
+}
+
+public struct SafetensorsHeaderEntry: Sendable {
+    public let name: String
+    public let dtype: SafetensorsDType
+    public let shape: [Int]
+    public let byteCount: Int
+    public let dataStartOffset: Int
+    public let dataEndOffset: Int
 }
 
 public struct SafetensorsTensor: Sendable {
@@ -116,6 +136,49 @@ public enum SafetensorsIO {
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try out.write(to: url, options: .atomic)
+    }
+
+    /// Reads ONLY the safetensors JSON header via `FileHandle` without copying tensor payloads.
+    public static func readHeader(from url: URL) throws -> (entries: [String: SafetensorsHeaderEntry], metadata: [String: String]) {
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        guard let lenData = try fh.read(upToCount: 8), lenData.count == 8 else {
+            throw SafetensorsError.invalidHeader("File shorter than 8 bytes")
+        }
+        let headerLen = Int(lenData.withUnsafeBytes { UInt64(littleEndian: $0.load(as: UInt64.self)) })
+        guard headerLen > 0, let headerData = try fh.read(upToCount: headerLen), headerData.count == headerLen else {
+            throw SafetensorsError.invalidHeader("Invalid header length \(headerLen)")
+        }
+        guard let json = try JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
+            throw SafetensorsError.invalidHeader("Header is not a JSON object")
+        }
+        var metadata: [String: String] = [:]
+        if let meta = json["__metadata__"] as? [String: String] {
+            metadata = meta
+        }
+        var result: [String: SafetensorsHeaderEntry] = [:]
+        for (name, val) in json where name != "__metadata__" {
+            guard
+                let entry = val as? [String: Any],
+                let dtypeStr = entry["dtype"] as? String,
+                let dtype = SafetensorsDType(rawValue: dtypeStr),
+                let shape = entry["shape"] as? [Int],
+                let offsets = entry["data_offsets"] as? [Int],
+                offsets.count == 2,
+                offsets[1] >= offsets[0]
+            else {
+                throw SafetensorsError.invalidHeader("Malformed tensor descriptor for \(name)")
+            }
+            result[name] = SafetensorsHeaderEntry(
+                name: name,
+                dtype: dtype,
+                shape: shape,
+                byteCount: offsets[1] - offsets[0],
+                dataStartOffset: offsets[0],
+                dataEndOffset: offsets[1]
+            )
+        }
+        return (result, metadata)
     }
 
     public static func read(from url: URL) throws -> (tensors: [String: SafetensorsTensor], metadata: [String: String]) {

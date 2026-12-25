@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import AppKit
 import SwiftUI
 
@@ -64,7 +67,7 @@ struct WholeChipApp: App {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(WholeChipTheme.ink)
                         }
-                        Text(state.chatServerRunning ? "30B Engine Active · :8089" : "Whole-Chip Ready · v0.1.0")
+                        Text(state.chatServerRunning ? "30B Engine Active · :8089" : "Whole-Chip Ready · v0.2.0")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(WholeChipTheme.muted)
                     }
@@ -98,6 +101,11 @@ struct WholeChipApp: App {
             .tint(WholeChipTheme.gold)
             .onAppear {
                 NSApplication.shared.setActivationPolicy(.regular)
+                if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+                   let iconImg = NSImage(contentsOf: iconURL)
+                {
+                    NSApplication.shared.applicationIconImage = iconImg
+                }
                 NSApplication.shared.activate(ignoringOtherApps: true)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in

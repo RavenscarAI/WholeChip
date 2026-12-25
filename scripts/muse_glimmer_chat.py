@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
 """
-WholeChip — Live Muse Glimmer 1.5 (30B) + DFlash-2 Parallel Block-Diffusion
+WholeChip — Muse Glimmer 1.5 (30B) + DFlash-2 Parallel Block-Diffusion Runner
 Interactive Terminal Chat, Local OpenAI-Compatible Server, and Benchmark Runner.
 
-Runs on a base 16 GB Apple M6 Mac mini with ZERO swap using:
-  - Target:  netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text (7.53 GB, 93.5% GSM8K)
-  - Drafter: netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit            (1.71 GB, parallel block diffusion)
+Built on Apple MLX and mlx-lm. Runs Meta's Muse Glimmer 1.5 30B (Apache 2.0) via
+NetProjects' LayerFit(TM) TCQ 2-bit text build and DFlash-2 4-bit drafter conversion.
+Not affiliated with Apple Inc., Meta, NetProjects, Sushi, or z-lab / Inco AI.
 """
 
 import argparse
@@ -13,6 +15,8 @@ import gc
 import http.server
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -25,16 +29,46 @@ import mlx.nn as nn
 from mlx_lm import load as mlx_load
 from mlx_lm.models.cache import KVCache, RotatingKVCache, trim_prompt_cache
 
-_LOCAL_MAIN = Path.home() / "Developer/ne-references/models/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text"
-_LOCAL_DRAFT = Path.home() / "Developer/ne-references/models/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+DEFAULT_MAIN_REPO = "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text"
+DEFAULT_MAIN_REVISION = "774da19dac78a2542af41b815e86abe3853780d6"
+DEFAULT_DRAFT_REPO = "netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+DEFAULT_DRAFT_REVISION = "f443a5b27dd65a8a19807c61126e3f52d8f3bfca"
+
+_REPO_MODELS = Path(__file__).resolve().parent.parent / "models"
+_LOCAL_MAIN = _REPO_MODELS / "Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text"
+_LOCAL_DRAFT = _REPO_MODELS / "Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+
 DEFAULT_MAIN_DIR = os.environ.get(
     "WHOLECHIP_MAIN_MODEL",
-    str(_LOCAL_MAIN) if _LOCAL_MAIN.exists() else "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text",
+    str(_LOCAL_MAIN) if _LOCAL_MAIN.exists() else DEFAULT_MAIN_REPO,
 )
 DEFAULT_DRAFT_DIR = os.environ.get(
     "WHOLECHIP_DRAFT_MODEL",
-    str(_LOCAL_DRAFT) if _LOCAL_DRAFT.exists() else "netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+    str(_LOCAL_DRAFT) if _LOCAL_DRAFT.exists() else DEFAULT_DRAFT_REPO,
 )
+
+
+def get_swap_used_mb() -> Optional[float]:
+    """Reads actual macOS system swap usage via `sysctl -n vm.swapusage`."""
+    try:
+        out = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.0,
+        )
+        m = re.search(r"used\s*=\s*([0-9.]+)([KMG])", out)
+        if not m:
+            return None
+        val = float(m.group(1))
+        unit = m.group(2)
+        if unit == "G":
+            return round(val * 1024.0, 1)
+        if unit == "K":
+            return round(val / 1024.0, 2)
+        return round(val, 1)
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -698,8 +732,16 @@ class MuseGlimmerRunner:
         self._gen_lock = threading.Lock()
         self.adaptive_block = adaptive_block
         t0 = time.perf_counter()
-        print(f"Loading Muse Glimmer 1.5 (30B) from {main_dir} (Metal cache cap={cache_limit_mb} MB)...", flush=True)
-        self.model, self.tokenizer = mlx_load(main_dir, trust_remote_code=True)
+        resolved_main = main_dir
+        if not Path(main_dir).exists():
+            from huggingface_hub import snapshot_download
+            rev = DEFAULT_MAIN_REVISION if main_dir == DEFAULT_MAIN_REPO else None
+            print(f"Resolving Hugging Face snapshot {main_dir} (revision={rev or 'default'})...", flush=True)
+            resolved_main = snapshot_download(repo_id=main_dir, revision=rev)
+        print(f"Loading Muse Glimmer 1.5 (30B) from {resolved_main} (Metal cache cap={cache_limit_mb} MB)...", flush=True)
+        # Note: trust_remote_code=True is required by NetProjects' LayerFit TCQ decoder (glimmer_trellis.py);
+        # remote downloads from the default Hugging Face repo are pinned to revision DEFAULT_MAIN_REVISION.
+        self.model, self.tokenizer = mlx_load(resolved_main, trust_remote_code=True)
         self._verify_trellis_kernel_compat()
         mx.clear_cache()
         self.load_main_s = time.perf_counter() - t0
@@ -711,7 +753,8 @@ class MuseGlimmerRunner:
             if not (draft_path / "model.safetensors").exists():
                 try:
                     from huggingface_hub import snapshot_download
-                    draft_path = Path(snapshot_download(repo_id=draft_dir))
+                    drev = DEFAULT_DRAFT_REVISION if draft_dir == DEFAULT_DRAFT_REPO else None
+                    draft_path = Path(snapshot_download(repo_id=draft_dir, revision=drev))
                 except Exception as e:
                     print(f"Warning: could not resolve DFlash-2 drafter '{draft_dir}' ({e}); continuing in solo mode.", flush=True)
                     draft_path = None
@@ -853,7 +896,15 @@ class MuseGlimmerRunner:
             return full[len(prev_text) :], full
         return "", prev_text
 
-    def stream_solo(self, prompt_ids: List[int], max_tokens: int = 1024) -> Generator[Dict, None, None]:
+    def _transition_to_answer_tokens(self) -> List[int]:
+        return self.tokenizer.encode("<|eom|><|start|>assistant to=user<|message|>", add_special_tokens=False)
+
+    def stream_solo(
+        self,
+        prompt_ids: List[int],
+        max_tokens: int = 1024,
+        max_thinking_tokens: Optional[int] = None,
+    ) -> Generator[Dict, None, None]:
         with self._gen_lock:
             cache = self.model.make_cache()
             try:
@@ -864,6 +915,7 @@ class MuseGlimmerRunner:
                 generated = [tok]
                 vis_tokens: List[int] = [] if tok in self.eos_ids else [tok]
                 prev_text = ""
+                forced_answer = False
                 t_gen0 = time.perf_counter()
                 first_text, prev_text = self._decode_delta(vis_tokens, prev_text)
                 yield {
@@ -877,6 +929,37 @@ class MuseGlimmerRunner:
                 }
 
                 while len(generated) < max_tokens and tok not in self.eos_ids:
+                    if (
+                        max_thinking_tokens is not None
+                        and not forced_answer
+                        and len(generated) >= max_thinking_tokens
+                        and "to=user<|message|>" not in prev_text
+                    ):
+                        forced_answer = True
+                        trans_ids = self._transition_to_answer_tokens()
+                        if trans_ids:
+                            t_logits, _ = target_forward_with_taps(
+                                self.model, mx.array([[tok] + trans_ids], dtype=mx.int32), cache, last_only=True
+                            )
+                            tok = int(mx.argmax(t_logits[0, -1]).item())
+                            generated.extend(trans_ids)
+                            generated.append(tok)
+                            vis_tokens.extend(trans_ids)
+                            if tok not in self.eos_ids:
+                                vis_tokens.append(tok)
+                            delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
+                            gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                            yield {
+                                "event": "chunk",
+                                "new_tokens": trans_ids + [tok],
+                                "text_delta": delta_txt,
+                                "tokens_generated": len(generated),
+                                "prefill_ms": prefill_ms,
+                                "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                                "mode": "solo",
+                            }
+                            continue
+
                     logits, _ = target_forward_with_taps(
                         self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True
                     )
@@ -928,9 +1011,10 @@ class MuseGlimmerRunner:
         max_tokens: int = 1024,
         block_size: Optional[int] = None,
         adaptive: Optional[bool] = None,
+        max_thinking_tokens: Optional[int] = None,
     ) -> Generator[Dict, None, None]:
         if self.drafter is None:
-            yield from self.stream_solo(prompt_ids, max_tokens=max_tokens)
+            yield from self.stream_solo(prompt_ids, max_tokens=max_tokens, max_thinking_tokens=max_thinking_tokens)
             return
 
         with self._gen_lock:
@@ -955,6 +1039,7 @@ class MuseGlimmerRunner:
                 generated = [tok]
                 vis_tokens: List[int] = [] if tok in self.eos_ids else [tok]
                 prev_text = ""
+                forced_answer = False
                 cycles = 0
                 total_accepted = 0
                 ema_acc = 4.0
@@ -973,6 +1058,46 @@ class MuseGlimmerRunner:
                 }
 
                 while len(generated) < max_tokens and tok not in self.eos_ids:
+                    if (
+                        max_thinking_tokens is not None
+                        and not forced_answer
+                        and len(generated) >= max_thinking_tokens
+                        and "to=user<|message|>" not in prev_text
+                    ):
+                        forced_answer = True
+                        trans_ids = self._transition_to_answer_tokens()
+                        if trans_ids:
+                            feed_ids = [tok] + trans_ids
+                            t_logits, t_taps = target_forward_with_taps(
+                                self.model,
+                                mx.array([feed_ids], dtype=mx.int32),
+                                target_cache,
+                                self.drafter.target_layer_ids,
+                                last_only=True,
+                            )
+                            tok = int(mx.argmax(t_logits[0, -1]).item())
+                            pending_taps = (
+                                t_taps if pending_taps is None else mx.concatenate([pending_taps, t_taps], axis=1)
+                            )
+                            generated.extend(trans_ids)
+                            generated.append(tok)
+                            vis_tokens.extend(trans_ids)
+                            if tok not in self.eos_ids:
+                                vis_tokens.append(tok)
+                            delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
+                            gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                            yield {
+                                "event": "chunk",
+                                "new_tokens": trans_ids + [tok],
+                                "text_delta": delta_txt,
+                                "tokens_generated": len(generated),
+                                "prefill_ms": prefill_ms,
+                                "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                                "cycles": cycles,
+                                "avg_accepted_per_cycle": total_accepted / max(1, cycles),
+                                "mode": "dflash",
+                            }
+                            continue
                     cycles += 1
                     if use_adaptive and max_blk >= 12:
                         if ema_acc < 3.2:
@@ -1127,6 +1252,7 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                     "drafter_loaded": runner.drafter is not None,
                     "active_gb": round(mx.get_active_memory() / 1e9, 2),
                     "cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                    "swap_used_mb": get_swap_used_mb(),
                 })
             else:
                 self._send_json(404, {"error": "not found"})
@@ -1148,11 +1274,13 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                 prompt_str = runner.format_prompt(messages, reasoning_effort=effort)
                 prompt_ids = runner.tokenizer.encode(prompt_str)
                 started_user = (effort == "none")
+                # Reserve at least 35% of max_tokens for the final visible answer when reasoning is enabled
+                max_think = None if started_user else max(128, int(max_tokens * 0.65))
 
                 gen = (
-                    runner.stream_dflash(prompt_ids, max_tokens=max_tokens)
+                    runner.stream_dflash(prompt_ids, max_tokens=max_tokens, max_thinking_tokens=max_think)
                     if (use_dflash and runner.drafter is not None)
-                    else runner.stream_solo(prompt_ids, max_tokens=max_tokens)
+                    else runner.stream_solo(prompt_ids, max_tokens=max_tokens, max_thinking_tokens=max_think)
                 )
 
                 if stream_mode:
@@ -1205,6 +1333,7 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                                     "avg_accepted_per_cycle": round(ev["avg_accepted_per_cycle"], 2) if "avg_accepted_per_cycle" in ev else None,
                                     "active_gb": round(mx.get_active_memory() / 1e9, 2),
                                     "cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                                    "swap_used_mb": get_swap_used_mb(),
                                 }
                                 self._send_sse({
                                     "id": req_id,

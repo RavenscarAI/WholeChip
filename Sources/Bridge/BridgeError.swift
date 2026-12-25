@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Foundation
 
 /// Typed errors returned by `Bridge` for both Door 1 (`AppleNeuralEngine`) and Door 2 (`e5rt`).

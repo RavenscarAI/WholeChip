@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Accelerate
 import Bridge
 import Foundation
@@ -420,14 +423,27 @@ enum MuseSiliconBench {
                 print("  [ANE INT8 constexpr_affine_dequantize] Unsupported on Door 1: \(error)")
             }
 
-            // Test 3: Hardware 4-bit LUT weight decompression on M6 ANE (constexpr_lut_to_dense)
+            // Test 3: 4-bit LUT weights on ANE (constexpr_lut_to_dense) — numerical CPU reference + blob/footprint check
             do {
                 let cIn = 1024, cOut = 1024, s = 64
-                // Pack 16 fp16 LUT entries + uint4 indices (2 indices/byte) into one single BLOBFILE
-                var lutF16 = [UInt16](repeating: Float16(0.01).bitPattern, count: 16)
-                for k in 0..<16 { lutF16[k] = Float16(Float(k - 8) * 0.01).bitPattern }
+                // 16 distinct non-zero fp16 LUT entries + varied uint4 indices (2 indices/byte)
+                var lutVals = [Float](repeating: 0, count: 16)
+                var lutF16 = [UInt16](repeating: 0, count: 16)
+                for k in 0..<16 {
+                    let h = Float16(Float(k - 8) * 0.05 + 0.025)
+                    lutF16[k] = h.bitPattern
+                    lutVals[k] = Float(h)
+                }
                 let lutData = lutF16.withUnsafeBytes { Data($0) }
-                let idxData = Data(repeating: 0x37, count: (cOut * cIn) / 2)
+                var idxBytes = [UInt8](repeating: 0, count: (cOut * cIn) / 2)
+                for r in 0..<cOut {
+                    for cp in 0..<(cIn / 2) {
+                        let lo = UInt8((r * 13 + cp * 7 + 1) & 0x0F)
+                        let hi = UInt8((r * 5 + cp * 11 + 6) & 0x0F)
+                        idxBytes[r * (cIn / 2) + cp] = lo | (hi << 4)
+                    }
+                }
+                let idxData = Data(idxBytes)
                 var blob = Data(count: 128 + ((lutData.count + 63) & ~63) + 64 + idxData.count)
                 let lutOff = 64
                 let idxHeaderOff = 128 + ((lutData.count + 63) & ~63)
@@ -473,7 +489,50 @@ enum MuseSiliconBench {
                 defer { try? prog.unload() }
                 let inSurf = try IOSurfaceBuffer(byteCount: cIn * s * 2)
                 let outSurf = try IOSurfaceBuffer(byteCount: cOut * s * 2)
+
+                // Feed non-zero deterministic input [cIn, s] (round-tripped through fp16 to match ANE input precision)
+                var xInput = [Float](repeating: 0, count: cIn * s)
+                for i in 0..<(cIn * s) {
+                    xInput[i] = Float(Float16(sin(Float(i) * 0.13) * 0.5 + cos(Float(i) * 0.07) * 0.25))
+                }
+                try inSurf.writeFloat16(from: xInput)
                 try prog.evaluate(inputs: [inSurf], outputs: [outSurf])
+                let aneOut = try outSurf.readFloat16AsFloat32(count: cOut * s)
+
+                // Independent CPU FP32 reference checking both lo-nibble-first and hi-nibble-first uint4 packing
+                var wLo = [Float](repeating: 0, count: cOut * cIn)
+                var wHi = [Float](repeating: 0, count: cOut * cIn)
+                for r in 0..<cOut {
+                    for cp in 0..<(cIn / 2) {
+                        let byte = idxBytes[r * (cIn / 2) + cp]
+                        let loVal = lutVals[Int(byte & 0x0F)]
+                        let hiVal = lutVals[Int((byte >> 4) & 0x0F)]
+                        wLo[r * cIn + cp * 2] = loVal
+                        wLo[r * cIn + cp * 2 + 1] = hiVal
+                        wHi[r * cIn + cp * 2] = hiVal
+                        wHi[r * cIn + cp * 2 + 1] = loVal
+                    }
+                }
+                var refLo = [Float](repeating: 0, count: cOut * s)
+                var refHi = [Float](repeating: 0, count: cOut * s)
+                vDSP_mmul(wLo, 1, xInput, 1, &refLo, 1, vDSP_Length(cOut), vDSP_Length(s), vDSP_Length(cIn))
+                vDSP_mmul(wHi, 1, xInput, 1, &refHi, 1, vDSP_Length(cOut), vDSP_Length(s), vDSP_Length(cIn))
+                func compareVec(_ a: [Float], _ b: [Float]) -> (cos: Double, maxErr: Float) {
+                    var dot = 0.0, na = 0.0, nb = 0.0
+                    var maxE: Float = 0
+                    for i in 0..<a.count {
+                        let da = Double(a[i]), db = Double(b[i])
+                        dot += da * db; na += da * da; nb += db * db
+                        maxE = max(maxE, abs(a[i] - b[i]))
+                    }
+                    let c = (na > 0 && nb > 0) ? dot / (sqrt(na) * sqrt(nb)) : 0
+                    return (c, maxE)
+                }
+                let cmpLo = compareVec(aneOut, refLo)
+                let cmpHi = compareVec(aneOut, refHi)
+                let packing = cmpLo.cos >= cmpHi.cos ? "lo-nibble-first" : "hi-nibble-first"
+                let bestCmp = cmpLo.cos >= cmpHi.cos ? cmpLo : cmpHi
+
                 var times: [Double] = []
                 for _ in 0..<15 {
                     let e0 = DispatchTime.now().uptimeNanoseconds
@@ -481,7 +540,13 @@ enum MuseSiliconBench {
                     times.append(Double(DispatchTime.now().uptimeNanoseconds - e0) / 1e3)
                 }
                 times.sort()
-                print(String(format: "  [ANE LUT4 constexpr_lut_to_dense]      PASS! compile=%5.1f ms | eval=%6.1f us", compMs, times[times.count / 2]))
+                let fp16BlobBytes = cOut * cIn * 2
+                let statusStr = bestCmp.cos > 0.999 ? "PASS (verified vs CPU)" : "WRONG_NUMBERS"
+                print(String(
+                    format: "  [ANE LUT4 constexpr_lut_to_dense]      %@ | compile=%5.1f ms | eval=%6.1f us | cos=%.6f maxErr=%.4f (%@) | input blob %.2f MB vs %.2f MB fp16 (note: aned compile-time expansion not observable from user-space)",
+                    statusStr, compMs, times[times.count / 2], bestCmp.cos, bestCmp.maxErr, packing,
+                    Double(blob.count) / 1e6, Double(fp16BlobBytes) / 1e6
+                ))
             } catch {
                 print("  [ANE LUT4 constexpr_lut_to_dense]      Unsupported on Door 1: \(error)")
             }

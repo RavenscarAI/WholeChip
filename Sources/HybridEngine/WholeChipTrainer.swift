@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Accelerate
 import Engine
 import Foundation
@@ -20,6 +23,11 @@ public struct WholeChipTrainOptions: Sendable {
     public var loraRank: Int
     public var loraAlpha: Float
     public var useFP8: Bool
+    public var teacherCheckpointDir: String?
+    public var cosineDecay: Bool
+    public var minLearningRate: Float
+    public var valEvery: Int
+    public var valSequences: Int
 
     public init(
         mode: TrainingMode = .hybrid,
@@ -37,7 +45,12 @@ public struct WholeChipTrainOptions: Sendable {
         logPath: String? = nil,
         loraRank: Int = 8,
         loraAlpha: Float = 16.0,
-        useFP8: Bool = false
+        useFP8: Bool = false,
+        teacherCheckpointDir: String? = nil,
+        cosineDecay: Bool = false,
+        minLearningRate: Float = 3e-5,
+        valEvery: Int = 0,
+        valSequences: Int = 0
     ) {
         self.mode = mode
         self.config = config
@@ -55,6 +68,11 @@ public struct WholeChipTrainOptions: Sendable {
         self.loraRank = loraRank
         self.loraAlpha = loraAlpha
         self.useFP8 = useFP8
+        self.teacherCheckpointDir = teacherCheckpointDir
+        self.cosineDecay = cosineDecay
+        self.minLearningRate = minLearningRate
+        self.valEvery = valEvery
+        self.valSequences = valSequences
     }
 }
 
@@ -81,9 +99,12 @@ public final class WholeChipTrainer: @unchecked Sendable {
     public let dataset: TokenDataset
     public var weights: FullLMWeights
     public var currentStep: Int = 0
+    public var lastLoss: Float = 0
     public var bestLoss: Float = .greatestFiniteMagnitude
+    public private(set) var teacherLoadedFromCheckpoint: Bool = false
 
     private var opt: AdamWOptimizer
+    private var pendingGPUOptimizerTensors: [String: SafetensorsTensor]? = nil
     private var embedState: AdamTensorState
     private var finalGammaState: AdamTensorState
     private var lmHeadState: AdamTensorState
@@ -146,6 +167,10 @@ public final class WholeChipTrainer: @unchecked Sendable {
         case .gpu:
             self.gpuEngine = try MetalGPUTransformer(config: cfg, batchSize: options.gpuBatchSize, useFP8: options.useFP8)
             try self.gpuEngine?.enableGPUAdamW(from: self.weights)
+            if let optTensors = pendingGPUOptimizerTensors {
+                try self.gpuEngine?.importAdamMoments(optTensors)
+                pendingGPUOptimizerTensors = nil
+            }
         case .hybrid:
             self.gpuEngine = try MetalGPUTransformer(config: cfg, batchSize: options.gpuBatchSize, useFP8: options.useFP8)
             self.aneEngine = try PersistentANELM(
@@ -153,14 +178,29 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 lossScale: LossScaleConfig(scale: options.lossScale)
             )
             try self.gpuEngine?.enableGPUAdamW(from: self.weights)
+            if let optTensors = pendingGPUOptimizerTensors {
+                try self.gpuEngine?.importAdamMoments(optTensors)
+                pendingGPUOptimizerTensors = nil
+            }
             try self.aneEngine?.syncWeights(self.weights)
         case .distill:
-            // Frozen Fused Single-BLOBFILE ANE Teacher + Metal 4.1 FP8 GPU Student running in an ASYNC DOUBLE-BUFFERED PIPELINE!
+            // Frozen fused single-BLOBFILE ANE teacher + Metal 4.1 FP8 GPU student in an async pipelined loop.
             self.gpuEngine = try MetalGPUTransformer(config: cfg, batchSize: options.gpuBatchSize, useFP8: options.useFP8)
             try self.gpuEngine?.enableGPUAdamW(from: self.weights)
-            let teacherW = FullLMWeights.deterministic(
-                numLayers: cfg.numLayers, shape: cfg.blockShape, vocabSize: cfg.vocabSize, seed: 9001
-            )
+            if let optTensors = pendingGPUOptimizerTensors {
+                try self.gpuEngine?.importAdamMoments(optTensors)
+                pendingGPUOptimizerTensors = nil
+            }
+            let teacherW: FullLMWeights
+            if let tDir = options.teacherCheckpointDir {
+                teacherW = try Self.loadWeightsOnly(from: URL(fileURLWithPath: tDir), config: cfg)
+                self.teacherLoadedFromCheckpoint = true
+            } else {
+                teacherW = FullLMWeights.deterministic(
+                    numLayers: cfg.numLayers, shape: cfg.blockShape, vocabSize: cfg.vocabSize, seed: 9001
+                )
+                self.teacherLoadedFromCheckpoint = false
+            }
             let aneB = (options.gpuBatchSize % 8 == 0) ? 8 : ((options.gpuBatchSize % 4 == 0) ? 4 : ((options.gpuBatchSize % 2 == 0) ? 2 : 1))
             self.frozenANETeacher = try FrozenANETeacher(numLayers: cfg.numLayers, shape: cfg.blockShape, weights: teacherW, aneBatch: aneB)
             try self.gpuEngine?.setTeacherLMHead(teacherW.lmHead)
@@ -192,10 +232,10 @@ public final class WholeChipTrainer: @unchecked Sendable {
         let qGPU = DispatchQueue(label: "ravenscar.hybrid.gpu", qos: .userInteractive)
         let qANE = DispatchQueue(label: "ravenscar.hybrid.ane", qos: .userInteractive)
 
-        // Helper for pipelined Fused-BLOBFILE ANE teacher hidden states ([gpuBS * S, D])!
-        // Runs ALL transformer layers on Apple Neural Engine via 1 fused conv+attention program/layer (zero CPU copies!)
-        // and offloads the V=32,000 lmHead to Metal GPU (38.6 TFLOPS FP8 NAX)!
+        // Helper for pipelined single-BLOBFILE ANE teacher hidden states ([gpuBS * S, D]).
+        // Runs transformer layers on ANE and returns CPU-normalized/transposed hidden states for GPU LM-head projection.
         let distillBS = options.gpuBatchSize
+        let distillSeqsPerStep = max(1, options.gpuMicroBatches) * distillBS
         let distillDS = self.dataset
         @Sendable func runANETeacherMicroBatch(stepIdx: Int, microIdx: Int, teacher: FrozenANETeacher) throws -> (hiddenSD: [Float], ms: Double) {
             let bs = distillBS
@@ -209,7 +249,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 var chunkIn: [Int] = []
                 chunkIn.reserveCapacity(ab * s)
                 for j in 0..<ab {
-                    let b = distillDS.batch(step: stepIdx, microBatchIndex: baseSeq + bi + j, seq: s)
+                    let b = distillDS.batch(step: stepIdx, microBatchIndex: baseSeq + bi + j, seq: s, sequencesPerStep: distillSeqsPerStep)
                     chunkIn.append(contentsOf: b.inputs)
                 }
                 let hSD = try teacher.forwardHiddenStatesSV(inputs: chunkIn)
@@ -224,7 +264,18 @@ public final class WholeChipTrainer: @unchecked Sendable {
             return (out, Double(DispatchTime.now().uptimeNanoseconds - a0) / 1_000_000.0)
         }
 
-        // Prefetch (step=startStep, micro=0) hidden states on ANE for double-buffered pipelined online distillation!
+        func scheduledLR(localIdx: Int) -> Float {
+            guard options.cosineDecay, options.steps > 1 else { return options.learningRate }
+            let progress = Double(localIdx) / Double(max(1, options.steps - 1))
+            let cosFactor = 0.5 * (1.0 + cos(Double.pi * progress))
+            return options.minLearningRate + Float(cosFactor) * (options.learningRate - options.minLearningRate)
+        }
+
+        let valLossBefore: Float? = (options.valSequences > 0 && gpuEngine != nil)
+            ? try evaluateValidationLoss(numSequences: options.valSequences)
+            : nil
+
+        // Prefetch (step=startStep, micro=0) hidden states on ANE for double-buffered pipelined distillation.
         var prefetchedTeacherHidden: [Float]? = nil
         if options.mode == .distill, let teacher = frozenANETeacher, options.steps > 0 {
             let (t0Hidden, _) = try runANETeacherMicroBatch(stepIdx: startStep, microIdx: 0, teacher: teacher)
@@ -239,6 +290,8 @@ public final class WholeChipTrainer: @unchecked Sendable {
             if shouldStop?() == true { break }
             executedSteps += 1
             let step = startStep + localIdx
+            let stepLR = scheduledLR(localIdx: localIdx)
+            self.opt.learningRate = stepLR
             let t0 = DispatchTime.now().uptimeNanoseconds
 
             var stepLoss: Float = 0
@@ -255,7 +308,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 var acc = FullLMWeights.zeros(numLayers: cfg.numLayers, shape: cfg.blockShape, vocabSize: cfg.vocabSize)
                 let a0 = DispatchTime.now().uptimeNanoseconds
                 for mb in 0..<k {
-                    let b = dataset.batch(step: step, microBatchIndex: mb, seq: cfg.seq)
+                    let b = dataset.batch(step: step, microBatchIndex: mb, seq: cfg.seq, sequencesPerStep: k)
                     let (l, g) = try ane.forwardBackwardMicroBatch(inputs: b.inputs, targets: b.targets, weights: weights)
                     stepLoss += l / Float(k)
                     acc.accumulate(g, scale: 1.0 / Float(k))
@@ -267,6 +320,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
             case .gpu:
                 guard let gpu = gpuEngine else { throw EngineError.invalidInput(detail: "GPU engine missing") }
                 let k = max(1, options.gpuMicroBatches)
+                let seqsPerStep = k * options.gpuBatchSize
                 let g0 = DispatchTime.now().uptimeNanoseconds
                 for mb in 0..<k {
                     var flatIn: [Int] = []
@@ -274,7 +328,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
                     flatIn.reserveCapacity(options.gpuBatchSize * cfg.seq)
                     flatTgt.reserveCapacity(options.gpuBatchSize * cfg.seq)
                     for bi in 0..<options.gpuBatchSize {
-                        let b = dataset.batch(step: step, microBatchIndex: mb * options.gpuBatchSize + bi, seq: cfg.seq)
+                        let b = dataset.batch(step: step, microBatchIndex: mb * options.gpuBatchSize + bi, seq: cfg.seq, sequencesPerStep: seqsPerStep)
                         flatIn.append(contentsOf: b.inputs)
                         flatTgt.append(contentsOf: b.targets)
                     }
@@ -282,12 +336,15 @@ public final class WholeChipTrainer: @unchecked Sendable {
                     stepLoss += l / Float(k)
                 }
                 gpuMs = Double(DispatchTime.now().uptimeNanoseconds - g0) / 1_000_000.0
-                gpuSeqs = k * options.gpuBatchSize
-                // GPU-resident fused AdamW (zero CPU readbacks, zero fp32->fp16 re-uploads!)
+                gpuSeqs = seqsPerStep
                 opt.nextStep()
                 try gpu.applyGPUAdamW(
                     gradScale: 1.0 / Float(k),
-                    lr: options.learningRate,
+                    lr: stepLR,
+                    beta1: opt.beta1,
+                    beta2: opt.beta2,
+                    eps: opt.eps,
+                    weightDecay: opt.weightDecay,
                     step: opt.stepCount
                 )
 
@@ -313,7 +370,6 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 let ds = self.dataset
                 let gpuBS = options.gpuBatchSize
 
-                // Launch Metal GPU (zero-readback in-place accumulation!) and Neural Engine CONCURRENTLY!
                 let grp = DispatchGroup()
                 grp.enter()
                 qGPU.async {
@@ -325,7 +381,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
                             flatIn.reserveCapacity(gpuBS * cfg.seq)
                             flatTgt.reserveCapacity(gpuBS * cfg.seq)
                             for bi in 0..<gpuBS {
-                                let b = ds.batch(step: step, microBatchIndex: mb * gpuBS + bi, seq: cfg.seq)
+                                let b = ds.batch(step: step, microBatchIndex: mb * gpuBS + bi, seq: cfg.seq, sequencesPerStep: totalSeqs)
                                 flatIn.append(contentsOf: b.inputs)
                                 flatTgt.append(contentsOf: b.targets)
                             }
@@ -344,7 +400,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
                         var acc = FullLMWeights.zeros(numLayers: cfg.numLayers, shape: cfg.blockShape, vocabSize: cfg.vocabSize)
                         let s0 = DispatchTime.now().uptimeNanoseconds
                         for mb in 0..<kANE {
-                            let b = ds.batch(step: step, microBatchIndex: kGPU * gpuBS + mb, seq: cfg.seq)
+                            let b = ds.batch(step: step, microBatchIndex: kGPU * gpuBS + mb, seq: cfg.seq, sequencesPerStep: totalSeqs)
                             let (l, g) = try ane.forwardBackwardMicroBatch(inputs: b.inputs, targets: b.targets, weights: wSnapshot)
                             aOut.loss += l
                             acc.accumulate(g, scale: 1.0)
@@ -363,14 +419,17 @@ public final class WholeChipTrainer: @unchecked Sendable {
 
                 let invTotal = 1.0 / Float(totalSeqs)
                 stepLoss = (gOut.loss + aOut.loss) * invTotal
-                // Exact mathematical merge: gpu_acc holds (1/gpuBS)*sum_gpu; add (1/gpuBS)*sum_ane, then scale by gpuBS/totalSeqs!
                 if let ag = aOut.grads {
                     gpu.addExternalGradients(ag, scale: 1.0 / Float(gpuBS))
                 }
                 opt.nextStep()
                 try gpu.applyGPUAdamW(
                     gradScale: Float(gpuBS) * invTotal,
-                    lr: options.learningRate,
+                    lr: stepLR,
+                    beta1: opt.beta1,
+                    beta2: opt.beta2,
+                    eps: opt.eps,
+                    weightDecay: opt.weightDecay,
                     step: opt.stepCount
                 )
                 try gpu.syncHybridStateToANE(ane, cpuWeights: &weights)
@@ -383,17 +442,15 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 }
                 let bs = options.gpuBatchSize
                 let k = max(1, options.gpuMicroBatches)
+                let seqsPerStep = k * bs
                 opt.nextStep()
                 let adamStep = opt.stepCount
-                let lrNow = options.learningRate
+                let lrNow = stepLR
+                let b1 = opt.beta1, b2 = opt.beta2, epsNow = opt.eps, wdNow = opt.weightDecay
                 var totalGPUMs = 0.0
                 var totalANEMs = 0.0
                 var totalANESeqs = 0
 
-                // TRUE WHOLE-CHIP MICROBATCH-PIPELINED ONLINE DISTILLATION:
-                // For every microbatch `mb = 0..<k`:
-                //   Metal 4.1 FP8 GPU projects Teacher LM-Head + trains Student (fwd+bwd, and AdamW on mb==k-1)
-                //   CONCURRENTLY while Apple M6 Neural Engine computes the NEXT microbatch's full frozen Teacher backbone!
                 final class DistillBox: @unchecked Sendable {
                     var loss: Float = 0
                     var gpuMs: Double = 0
@@ -412,7 +469,7 @@ public final class WholeChipTrainer: @unchecked Sendable {
                     flatIn.reserveCapacity(bs * cfg.seq)
                     flatTgt.reserveCapacity(bs * cfg.seq)
                     for bi in 0..<bs {
-                        let b = dataset.batch(step: step, microBatchIndex: mb * bs + bi, seq: cfg.seq)
+                        let b = dataset.batch(step: step, microBatchIndex: mb * bs + bi, seq: cfg.seq, sequencesPerStep: seqsPerStep)
                         flatIn.append(contentsOf: b.inputs)
                         flatTgt.append(contentsOf: b.targets)
                     }
@@ -438,7 +495,11 @@ public final class WholeChipTrainer: @unchecked Sendable {
                                 teacherHidden: curTeacherHidden, distillAlpha: 0.5, temperature: 2.0
                             )
                             if doAdam {
-                                try gpu.applyGPUAdamW(gradScale: gradScaleNow, lr: lrNow, step: adamStep)
+                                try gpu.applyGPUAdamW(
+                                    gradScale: gradScaleNow, lr: lrNow,
+                                    beta1: b1, beta2: b2, eps: epsNow, weightDecay: wdNow,
+                                    step: adamStep
+                                )
                             }
                             box.gpuMs = Double(DispatchTime.now().uptimeNanoseconds - g0) / 1_000_000.0
                         } catch {
@@ -470,14 +531,14 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 }
                 gpuMs = totalGPUMs
                 aneMs = totalANEMs
-                gpuSeqs = k * bs
+                gpuSeqs = seqsPerStep
                 aneSeqs = totalANESeqs
 
             case .qlora:
                 break
             }
 
-            // CPU AdamW path (for .ane and .distill modes; .gpu and .hybrid already ran GPU-resident AdamW above!)
+            // CPU AdamW path (for .ane mode; .gpu, .hybrid, and .distill run GPU-resident AdamW above)
             if let mg = mergedGrads {
                 try applyAdamStep(grads: mg)
                 gpuEngine?.syncWeights(weights)
@@ -489,9 +550,26 @@ public final class WholeChipTrainer: @unchecked Sendable {
             currentStep = step + 1
             if localIdx == 0 { firstLoss = stepLoss }
             lastLoss = stepLoss
+            self.lastLoss = stepLoss
             if stepLoss < bestLoss { bestLoss = stepLoss }
 
-            // Periodic drift check (Rule 5)
+            let stepMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            let stepTokens = Double(max(1, gpuSeqs + (options.mode == .distill ? 0 : aneSeqs)) * cfg.seq)
+            let tokSec = stepTokens / (stepMs / 1000.0)
+            stepTimes.append(stepMs)
+            tokRates.append(tokSec)
+            gpuTimes.append(gpuMs)
+            aneTimes.append(aneMs)
+
+            // Periodic held-out validation loss (measured outside step timer so tok/s reflects pure training step speed)
+            var stepValLoss: Float? = nil
+            if options.valEvery > 0 && options.valSequences > 0 && gpuEngine != nil &&
+               ((localIdx + 1) % options.valEvery == 0 || localIdx == options.steps - 1)
+            {
+                stepValLoss = try evaluateValidationLoss(numSequences: options.valSequences)
+            }
+
+            // Periodic drift check
             var driftCos: Double? = nil
             if let ane = aneEngine, options.mode != .distill,
                options.driftCheckEvery > 0, (localIdx + 1) % options.driftCheckEvery == 0
@@ -516,27 +594,20 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 ckptOut = url.path
             }
 
-            let stepMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-            let stepTokens = Double(max(1, gpuSeqs + (options.mode == .distill ? 0 : aneSeqs)) * cfg.seq)
-            let tokSec = stepTokens / (stepMs / 1000.0)
-            stepTimes.append(stepMs)
-            tokRates.append(tokSec)
-            gpuTimes.append(gpuMs)
-            aneTimes.append(aneMs)
-
             let entry = StepLogEntry(
                 timestampUTC: ISO8601DateFormatter().string(from: Date()),
                 step: currentStep,
                 totalSteps: targetEndStep,
                 mode: options.mode,
                 loss: stepLoss,
+                valLoss: stepValLoss,
                 msPerStep: stepMs,
                 tokensPerSec: tokSec,
                 gpuMs: gpuMs,
                 aneMs: aneMs,
                 gpuMicroBatches: gpuSeqs,
                 aneMicroBatches: aneSeqs,
-                learningRate: options.learningRate,
+                learningRate: stepLR,
                 driftCosine: driftCos,
                 checkpointPath: ckptOut
             )
@@ -547,6 +618,9 @@ public final class WholeChipTrainer: @unchecked Sendable {
         if options.mode == .gpu || options.mode == .hybrid || options.mode == .distill {
             gpuEngine?.exportMasterWeights(into: &weights)
         }
+        let valLossAfter: Float? = (options.valSequences > 0 && gpuEngine != nil)
+            ? try evaluateValidationLoss(numSequences: options.valSequences)
+            : nil
         let totalMs = Double(DispatchTime.now().uptimeNanoseconds - runStart) / 1_000_000.0
         func med(_ a: [Double]) -> Double {
             let s = a.sorted()
@@ -559,14 +633,40 @@ public final class WholeChipTrainer: @unchecked Sendable {
             initialLoss: firstLoss,
             finalLoss: lastLoss,
             bestLoss: bestLoss,
-            valLossBefore: nil,
-            valLossAfter: nil,
+            valLossBefore: valLossBefore,
+            valLossAfter: valLossAfter,
             medianMsPerStep: med(stepTimes),
             medianTokensPerSec: med(tokRates),
             medianGPUMs: med(gpuTimes),
             medianANEMs: med(aneTimes),
             totalElapsedMs: totalMs
         )
+    }
+
+    /// Evaluates held-out cross-entropy loss across non-overlapping sequences from the 5% validation split.
+    public func evaluateValidationLoss(numSequences: Int) throws -> Float {
+        guard let gpu = gpuEngine else {
+            throw EngineError.invalidInput(detail: "Validation evaluation requires Metal GPU engine")
+        }
+        let cfg = options.config
+        let bs = options.gpuBatchSize
+        let avail = dataset.validationSequenceCount(seq: cfg.seq)
+        let nSeqs = max(bs, min(numSequences, avail))
+        let batches = max(1, nSeqs / bs)
+        var totalLoss: Double = 0
+        for bIdx in 0..<batches {
+            var flatIn: [Int] = []
+            var flatTgt: [Int] = []
+            flatIn.reserveCapacity(bs * cfg.seq)
+            flatTgt.reserveCapacity(bs * cfg.seq)
+            for bi in 0..<bs {
+                let b = dataset.batch(step: bIdx, microBatchIndex: bi, seq: cfg.seq, sequencesPerStep: bs, validation: true)
+                flatIn.append(contentsOf: b.inputs)
+                flatTgt.append(contentsOf: b.targets)
+            }
+            totalLoss += Double(try gpu.forwardCrossEntropyLoss(inputs: flatIn, targets: flatTgt))
+        }
+        return Float(totalLoss / Double(batches))
     }
 
     private func runQLoRA(
@@ -692,25 +792,66 @@ public final class WholeChipTrainer: @unchecked Sendable {
             tensors.append(.fromFloat32(name: "L\(l).w2", shape: [d, h], values: bw.w2))
         }
         try SafetensorsIO.write(tensors: tensors, metadata: ["step": "\(currentStep)"], to: dir.appendingPathComponent("weights.safetensors"))
+
+        // Save optimizer (m, v) moments alongside weights so resume continues the loss curve smoothly.
+        var optTensors: [SafetensorsTensor] = []
+        if let gpu = gpuEngine {
+            optTensors = gpu.exportAdamMoments()
+        } else if !layerStates.isEmpty {
+            optTensors = [
+                .fromFloat32(name: "embed.m", shape: [v, d], values: embedState.m),
+                .fromFloat32(name: "embed.v", shape: [v, d], values: embedState.v),
+                .fromFloat32(name: "final_gamma.m", shape: [d], values: finalGammaState.m),
+                .fromFloat32(name: "final_gamma.v", shape: [d], values: finalGammaState.v),
+                .fromFloat32(name: "lm_head.m", shape: [v, d], values: lmHeadState.m),
+                .fromFloat32(name: "lm_head.v", shape: [v, d], values: lmHeadState.v),
+            ]
+            for l in 0..<cfg.numLayers {
+                let ls = layerStates[l]
+                optTensors.append(.fromFloat32(name: "L\(l).gamma_attn.m", shape: [d], values: ls.ga.m))
+                optTensors.append(.fromFloat32(name: "L\(l).gamma_attn.v", shape: [d], values: ls.ga.v))
+                optTensors.append(.fromFloat32(name: "L\(l).wq.m", shape: [d, d], values: ls.wq.m))
+                optTensors.append(.fromFloat32(name: "L\(l).wq.v", shape: [d, d], values: ls.wq.v))
+                optTensors.append(.fromFloat32(name: "L\(l).wk.m", shape: [d, d], values: ls.wk.m))
+                optTensors.append(.fromFloat32(name: "L\(l).wk.v", shape: [d, d], values: ls.wk.v))
+                optTensors.append(.fromFloat32(name: "L\(l).wv.m", shape: [d, d], values: ls.wv.m))
+                optTensors.append(.fromFloat32(name: "L\(l).wv.v", shape: [d, d], values: ls.wv.v))
+                optTensors.append(.fromFloat32(name: "L\(l).wo.m", shape: [d, d], values: ls.wo.m))
+                optTensors.append(.fromFloat32(name: "L\(l).wo.v", shape: [d, d], values: ls.wo.v))
+                optTensors.append(.fromFloat32(name: "L\(l).gamma_ffn.m", shape: [d], values: ls.gf.m))
+                optTensors.append(.fromFloat32(name: "L\(l).gamma_ffn.v", shape: [d], values: ls.gf.v))
+                optTensors.append(.fromFloat32(name: "L\(l).w1.m", shape: [h, d], values: ls.w1.m))
+                optTensors.append(.fromFloat32(name: "L\(l).w1.v", shape: [h, d], values: ls.w1.v))
+                optTensors.append(.fromFloat32(name: "L\(l).w3.m", shape: [h, d], values: ls.w3.m))
+                optTensors.append(.fromFloat32(name: "L\(l).w3.v", shape: [h, d], values: ls.w3.v))
+                optTensors.append(.fromFloat32(name: "L\(l).w2.m", shape: [d, h], values: ls.w2.m))
+                optTensors.append(.fromFloat32(name: "L\(l).w2.v", shape: [d, h], values: ls.w2.v))
+            }
+        }
+        if !optTensors.isEmpty {
+            try SafetensorsIO.write(
+                tensors: optTensors,
+                metadata: ["step": "\(opt.stepCount)"],
+                to: dir.appendingPathComponent("optimizer.safetensors")
+            )
+        }
+
         let st = CheckpointState(
             step: currentStep, mode: options.mode, config: cfg,
-            lastLoss: bestLoss, bestLoss: bestLoss, learningRate: options.learningRate
+            lastLoss: self.lastLoss, bestLoss: bestLoss, learningRate: opt.learningRate
         )
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(st).write(to: dir.appendingPathComponent("state.json"), options: .atomic)
     }
 
-    public func loadCheckpoint(from dir: URL) throws {
-        let stateData = try Data(contentsOf: dir.appendingPathComponent("state.json"))
-        let st = try JSONDecoder().decode(CheckpointState.self, from: stateData)
+    private static func loadWeightsOnly(from dir: URL, config: LMModelConfig) throws -> FullLMWeights {
         let (tensors, _) = try SafetensorsIO.read(from: dir.appendingPathComponent("weights.safetensors"))
-
         func need(_ name: String) throws -> [Float] {
             guard let t = tensors[name] else { throw SafetensorsError.tensorNotFound(name) }
             return try t.asFloat32()
         }
         var layers: [BlockWeightsFP32] = []
-        for l in 0..<options.config.numLayers {
+        for l in 0..<config.numLayers {
             layers.append(BlockWeightsFP32(
                 gammaAttn: try need("L\(l).gamma_attn"),
                 wq: try need("L\(l).wq"), wk: try need("L\(l).wk"),
@@ -719,13 +860,51 @@ public final class WholeChipTrainer: @unchecked Sendable {
                 w1: try need("L\(l).w1"), w3: try need("L\(l).w3"), w2: try need("L\(l).w2")
             ))
         }
-        self.weights = FullLMWeights(
+        return FullLMWeights(
             embed: try need("embed"), layers: layers,
             finalGamma: try need("final_gamma"), lmHead: try need("lm_head")
         )
+    }
+
+    public func loadCheckpoint(from dir: URL) throws {
+        let stateData = try Data(contentsOf: dir.appendingPathComponent("state.json"))
+        let st = try JSONDecoder().decode(CheckpointState.self, from: stateData)
+        self.weights = try Self.loadWeightsOnly(from: dir, config: options.config)
         self.currentStep = st.step
+        self.lastLoss = st.lastLoss
         self.bestLoss = st.bestLoss
-        self.opt.stepCount = st.step
+
+        let optURL = dir.appendingPathComponent("optimizer.safetensors")
+        if FileManager.default.fileExists(atPath: optURL.path) {
+            let (optTensors, meta) = try SafetensorsIO.read(from: optURL)
+            let savedOptStep = meta["step"].flatMap(Int.init) ?? st.step
+            self.opt.stepCount = savedOptStep
+            if !layerStates.isEmpty {
+                func needOpt(_ name: String) throws -> [Float] {
+                    guard let t = optTensors[name] else { throw SafetensorsError.tensorNotFound(name) }
+                    return try t.asFloat32()
+                }
+                embedState.m = try needOpt("embed.m"); embedState.v = try needOpt("embed.v")
+                finalGammaState.m = try needOpt("final_gamma.m"); finalGammaState.v = try needOpt("final_gamma.v")
+                lmHeadState.m = try needOpt("lm_head.m"); lmHeadState.v = try needOpt("lm_head.v")
+                for l in 0..<options.config.numLayers {
+                    layerStates[l].ga.m = try needOpt("L\(l).gamma_attn.m"); layerStates[l].ga.v = try needOpt("L\(l).gamma_attn.v")
+                    layerStates[l].wq.m = try needOpt("L\(l).wq.m"); layerStates[l].wq.v = try needOpt("L\(l).wq.v")
+                    layerStates[l].wk.m = try needOpt("L\(l).wk.m"); layerStates[l].wk.v = try needOpt("L\(l).wk.v")
+                    layerStates[l].wv.m = try needOpt("L\(l).wv.m"); layerStates[l].wv.v = try needOpt("L\(l).wv.v")
+                    layerStates[l].wo.m = try needOpt("L\(l).wo.m"); layerStates[l].wo.v = try needOpt("L\(l).wo.v")
+                    layerStates[l].gf.m = try needOpt("L\(l).gamma_ffn.m"); layerStates[l].gf.v = try needOpt("L\(l).gamma_ffn.v")
+                    layerStates[l].w1.m = try needOpt("L\(l).w1.m"); layerStates[l].w1.v = try needOpt("L\(l).w1.v")
+                    layerStates[l].w3.m = try needOpt("L\(l).w3.m"); layerStates[l].w3.v = try needOpt("L\(l).w3.v")
+                    layerStates[l].w2.m = try needOpt("L\(l).w2.m"); layerStates[l].w2.v = try needOpt("L\(l).w2.v")
+                }
+            } else {
+                self.pendingGPUOptimizerTensors = optTensors
+            }
+        } else {
+            // Weights-only checkpoint: reset Adam step counter to 0 so bias correction matches fresh zero moments.
+            self.opt.stepCount = 0
+        }
     }
 
     /// Greedy / temperature sampling from current weights (works for byte-level or token models).

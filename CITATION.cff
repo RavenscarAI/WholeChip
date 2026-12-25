@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "WholeChip: Metal 4.1 FP8 NAX Training, ANE Hardware Probes, and Pipelined ANE||GPU Distillation on Apple Silicon"
+message: "If you use WholeChip or its Apple M6 / macOS 27.2 hardware probe results in your research, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Carter-Scofield
+    given-names: Barnaby
+    affiliation: Ravenscar AI
+  - family-names: Fletcher
+    given-names: Jo
+    affiliation: Ravenscar AI
+repository-code: "https://github.com/RavenscarAI/WholeChip"
+url: "https://ravenscar.ai/wholechip"
+version: 0.2.0
+date-released: "2026-12-25"
+license: AGPL-3.0-only
+keywords:
+  - apple-silicon
+  - metal
+  - fp8
+  - apple-neural-engine
+  - knowledge-distillation
+  - speculative-decoding
+  - swift

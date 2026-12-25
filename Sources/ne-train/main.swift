@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Foundation
 import HybridEngine
 
@@ -17,6 +20,11 @@ var driftEvery = 25
 var loraRank = 8
 var samplePrompt: String? = nil
 var useFP8 = false
+var teacherCheckpointDir: String? = nil
+var cosineDecay = false
+var minLR: Float? = nil
+var valEvery = 0
+var valSequences = 0
 
 let argv = Array(CommandLine.arguments.dropFirst())
 var i = 0
@@ -42,6 +50,11 @@ while i < argv.count {
     case "--lora-rank": if i + 1 < argv.count, let n = Int(argv[i + 1]) { loraRank = n; i += 1 }
     case "--sample": if i + 1 < argv.count { samplePrompt = argv[i + 1]; i += 1 }
     case "--fp8": useFP8 = true
+    case "--teacher-checkpoint": if i + 1 < argv.count { teacherCheckpointDir = argv[i + 1]; i += 1 }
+    case "--cosine": cosineDecay = true
+    case "--min-lr": if i + 1 < argv.count, let v = Float(argv[i + 1]) { minLR = v; i += 1 }
+    case "--val-every": if i + 1 < argv.count, let n = Int(argv[i + 1]) { valEvery = n; i += 1 }
+    case "--val-seqs": if i + 1 < argv.count, let n = Int(argv[i + 1]) { valSequences = n; i += 1 }
     default: break
     }
     i += 1
@@ -71,7 +84,12 @@ let opts = WholeChipTrainOptions(
     resume: resume,
     logPath: logPath,
     loraRank: loraRank,
-    useFP8: useFP8
+    useFP8: useFP8,
+    teacherCheckpointDir: teacherCheckpointDir,
+    cosineDecay: cosineDecay,
+    minLearningRate: minLR ?? (lr * 0.1),
+    valEvery: valEvery,
+    valSequences: valSequences
 )
 
 print("WholeChip ne-train")
@@ -79,12 +97,20 @@ print("Mode: \(mode.rawValue)\(useFP8 ? " [Metal 4.1 Hardware FP8 E4M3 NAX]" : "
 print("Params: \(String(format: "%.2fM", Double(config.parameterCount) / 1e6)) | Dataset: \(dataset.tokens.count) tokens (\(dataset.format.rawValue))")
 
 let trainer = try WholeChipTrainer(options: opts, dataset: dataset)
+if mode == .distill {
+    if let tDir = teacherCheckpointDir {
+        print("Teacher: loaded trained checkpoint from \(tDir)")
+    } else {
+        print("Teacher: deterministic untrained init (seed=9001; pipeline throughput benchmark only — pass --teacher-checkpoint <dir> for trained-teacher distillation)")
+    }
+}
 let summary = try trainer.run(onStep: { entry in
-    if entry.step == 1 || entry.step % max(1, steps / 10) == 0 || entry.step == entry.totalSteps {
+    if entry.step == 1 || entry.step % max(1, steps / 10) == 0 || entry.step == entry.totalSteps || entry.valLoss != nil {
         let driftStr = entry.driftCosine.map { String(format: " drift=%.5f", $0) } ?? ""
+        let valStr = entry.valLoss.map { String(format: " val=%.4f", $0) } ?? ""
         print(String(
-            format: "  step %4d/%d  loss=%.4f  %.2f ms/step  %.0f tok/s  (gpu=%.1fms[%d] ane=%.1fms[%d])%@",
-            entry.step, entry.totalSteps, entry.loss, entry.msPerStep, entry.tokensPerSec,
+            format: "  step %4d/%d  loss=%.4f%@  %.2f ms/step  %.0f tok/s  (gpu=%.1fms[%d] ane=%.1fms[%d])%@",
+            entry.step, entry.totalSteps, entry.loss, valStr, entry.msPerStep, entry.tokensPerSec,
             entry.gpuMs, entry.gpuMicroBatches, entry.aneMs, entry.aneMicroBatches, driftStr
         ))
     }

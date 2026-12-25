@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Accelerate
 import Bridge
 import Engine
@@ -161,7 +164,9 @@ public final class QLoRAFineTuner {
         self.rank = rank
         self.alpha = alpha
 
-        // Quantize all linear base weights to 4-bit to measure exact 4-bit footprint and QLoRA quantization noise
+        // Quantize-then-dequantize base linear weights to measure 4-bit quantization noise.
+        // Note: This prototype keeps dequantized FP32/FP16 weights in memory for ANE evaluation;
+        // it does NOT reduce resident RAM footprint like packed 4-bit QLoRA storage.
         var qBytes = 0
         var fBytes = 0
         var dequantLayers: [BlockWeightsFP32] = []

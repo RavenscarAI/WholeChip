@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Bridge
 import Engine
 import Foundation
@@ -55,6 +58,7 @@ struct WholeChipViewModel: Codable {
     let medianAllThree: Double
     let multiplierGPUPlusANE: Double
     let multiplierAllThree: Double
+    let medianFP16NAXSolo: Double?
     let medianFP8NAXSolo: Double?
     let medianFP8NAXPlusANE: Double?
     let medianFP8NAXAllThree: Double?
@@ -133,18 +137,31 @@ final class AppState: ObservableObject {
     @Published var serveSpecTokSec: Double?
     @Published var serveAcceptance: Double?
     @Published var serveParityOK: Bool?
-    @Published var serveModelLabel: String = "28L 0.6B-class target"
-    @Published var serveDraftLabel: String = "Draft K=5"
-    @Published var serveStatus: String = "Ready to benchmark ANE Draft + Metal GPU Verifier (0.6B or Full 52L Muse Glimmer 30B)"
+    @Published var serveModelLabel: String = "28L 0.6B synthetic target"
+    @Published var serveDraftLabel: String = "Draft K=5 (synthetic)"
+    @Published var serveStatus: String = "Ready to run synthetic-weight ANE + Metal verifier benchmarks (0.6B or 52L 30B-shape)"
 
     // Hardware probe
     @Published var probeReport: ProbeReportViewModel?
     @Published var wholeChipReport: WholeChipViewModel?
+    @Published var probeReportSource: String?
+    @Published var wholeChipReportSource: String?
+    @Published var probeRunning: Bool = false
 
     private var activeTrainer: WholeChipTrainer?
     private final class ControlFlags: @unchecked Sendable {
-        var stopRequested = false
-        var pauseRequested = false
+        private let lock = NSLock()
+        private var _stopRequested = false
+        private var _pauseRequested = false
+
+        var stopRequested: Bool {
+            get { lock.withLock { _stopRequested } }
+            set { lock.withLock { _stopRequested = newValue } }
+        }
+        var pauseRequested: Bool {
+            get { lock.withLock { _pauseRequested } }
+            set { lock.withLock { _pauseRequested = newValue } }
+        }
     }
     private let flags = ControlFlags()
 
@@ -164,7 +181,9 @@ final class AppState: ObservableObject {
                 let hasDrafter = (info["drafter_loaded"] as? Bool) ?? (activeMode == "dflash")
                 let activeGB = info["active_gb"] as? Double
                 let cacheGB = info["cache_gb"] as? Double
-                let ramText = activeGB.map { String(format: " · %.2f GB RAM (cache %.2f GB)", $0, cacheGB ?? 0.0) } ?? ""
+                let swapMB = info["swap_used_mb"] as? Double
+                let swapText = swapMB.map { String(format: ", swap %.0f MB", $0) } ?? ""
+                let ramText = activeGB.map { String(format: " · %.2f GB RAM (cache %.2f GB%@)", $0, cacheGB ?? 0.0, swapText) } ?? ""
                 await MainActor.run {
                     self.chatServerRunning = true
                     self.chatServerHasDrafter = hasDrafter
@@ -184,19 +203,25 @@ final class AppState: ObservableObject {
 
     private static func candidateRepoRoots() -> [URL] {
         let fm = FileManager.default
+        var roots: [URL] = []
+        if let envRoot = ProcessInfo.processInfo.environment["WHOLECHIP_REPO_ROOT"], !envRoot.isEmpty {
+            roots.append(URL(fileURLWithPath: envRoot))
+        }
         let bundleParent = Bundle.main.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        return [
-            bundleParent,
-            URL(fileURLWithPath: fm.currentDirectoryPath),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Developer/wholechip"),
-        ]
+        roots.append(bundleParent)
+        roots.append(URL(fileURLWithPath: fm.currentDirectoryPath))
+        roots.append(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Developer/wholechip"))
+        if let resURL = Bundle.main.resourceURL {
+            roots.append(resURL)
+        }
+        return roots
     }
 
-    func loadLocalReports() {
+    func loadLocalReports(fromCustomDir customDir: URL? = nil, isLiveRun: Bool = false) {
         let fm = FileManager.default
-        let searchRoots = Self.candidateRepoRoots().map { $0.appendingPathComponent("docs/results") }
+        let searchRoots = customDir.map { [$0] } ?? Self.candidateRepoRoots().map { $0.appendingPathComponent("docs/results") }
         for dir in searchRoots {
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             if let probeFile = files.first(where: { $0.lastPathComponent.hasPrefix("probe-") && $0.pathExtension == "json" }),
@@ -204,14 +229,52 @@ final class AppState: ObservableObject {
                let decoded = try? JSONDecoder().decode(ProbeReportViewModel.self, from: data)
             {
                 self.probeReport = decoded
+                self.probeReportSource = isLiveRun
+                    ? "Measured live on this Mac (\(decoded.machine.chip), \(decoded.timestampUTC))"
+                    : "Loaded committed file: \(probeFile.lastPathComponent) (recorded on \(decoded.machine.chip), \(decoded.timestampUTC))"
             }
             if let wcFile = files.first(where: { $0.lastPathComponent.hasPrefix("whole-chip-") && $0.pathExtension == "json" }),
                let data = try? Data(contentsOf: wcFile),
                let decoded = try? JSONDecoder().decode(WholeChipViewModel.self, from: data)
             {
                 self.wholeChipReport = decoded
+                self.wholeChipReportSource = isLiveRun
+                    ? "Measured live on this Mac (\(decoded.gpuDeviceName), \(decoded.timestampUTC))"
+                    : "Loaded committed file: \(wcFile.lastPathComponent) (recorded on \(decoded.gpuDeviceName), \(decoded.timestampUTC))"
             }
             if probeReport != nil { break }
+        }
+    }
+
+    func runLiveProbe() {
+        guard !probeRunning else { return }
+        let fm = FileManager.default
+        let probeBin = Self.candidateRepoRoots()
+            .flatMap { [$0.appendingPathComponent(".build/release/ne-probe"), $0.appendingPathComponent(".build/debug/ne-probe")] }
+            .first { fm.isExecutableFile(atPath: $0.path) }
+        guard let bin = probeBin else {
+            self.probeReportSource = "Build ne-probe first (`swift build -c release`) to run a live hardware probe."
+            return
+        }
+        probeRunning = true
+        let outDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("wholechip-live-probe")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let p1 = Process()
+            p1.executableURL = bin
+            p1.arguments = ["--skip-compile-loop", "--output-dir", outDir.path]
+            p1.standardOutput = Pipe(); p1.standardError = Pipe()
+            try? p1.run(); p1.waitUntilExit()
+
+            let p2 = Process()
+            p2.executableURL = bin
+            p2.arguments = ["--whole-chip", "--trials", "1", "--output-dir", outDir.path]
+            p2.standardOutput = Pipe(); p2.standardError = Pipe()
+            try? p2.run(); p2.waitUntilExit()
+
+            Task { @MainActor in
+                self?.loadLocalReports(fromCustomDir: outDir, isLiveRun: true)
+                self?.probeRunning = false
+            }
         }
     }
 
@@ -412,16 +475,15 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Runs the LIVE 52-layer Muse Glimmer 1.5 (30B, V=202,048) quantized Metal verifier + ANE Parallel DFlash-2 drafter
-    /// directly inside the native Mac app (~8.7 GB RAM, zero swap on 16 GB Apple Silicon!).
+    /// Runs the pure-Swift 52-layer 30B-shape synthetic architecture & bandwidth simulator (~8.7 GB RAM).
     func runMuse30BBenchmark() {
         guard !serveRunning else { return }
         if chatServerRunning && ProcessInfo.processInfo.physicalMemory <= 20 * 1024 * 1024 * 1024 {
-            serveStatus = "Stop the Muse 30B Chat server first before running the standalone 8.71 GB Swift 30B benchmark on a 16 GB Mac (prevents swap)."
+            serveStatus = "Stop the Muse 30B Chat server first before running the standalone 8.71 GB Swift 30B simulator on a 16 GB Mac."
             return
         }
         serveRunning = true
-        serveStatus = "Allocating FULL 52-layer Muse Glimmer 1.5 (30B, 8.71 GB Q2, zero swap) + compiling ANE DFlash-2..."
+        serveStatus = "Allocating synthetic 52-layer 30B-shape weights (8.71 GB Q2) + compiling ANE conv stand-in..."
         let nToks = min(max(serveTokens, 32), 56)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -446,16 +508,16 @@ final class AppState: ObservableObject {
                 let gb = Double(model.totalWeightBytes) / 1e9
 
                 Task { @MainActor in
-                    self?.serveModelLabel = String(format: "52L Muse 30B (%.2f GB · arch bench)", gb)
-                    self?.serveDraftLabel = "ANE DFlash-2 B=7"
+                    self?.serveModelLabel = String(format: "52L 30B-shape (%.2f GB · synthetic)", gb)
+                    self?.serveDraftLabel = "ANE stand-in B=7 (sim acc=6)"
                     self?.serveTargetTokSec = soloRate
                     self?.serveSpecTokSec = specRate
                     self?.serveAcceptance = avgAcc / 7.0
                     self?.serveParityOK = parity
                     self?.serveStatus = String(
-                        format: "Muse Glimmer 30B LIVE (%.2f GB, 0 swap): %.1f tok/s vs %.1f tok/s solo (%.2fx) | ANE DFlash-2 %.2f ms | parity=%@",
+                        format: "Synthetic 30B Simulator (%.2f GB, sim acc=6): %.1f tok/s vs %.1f tok/s solo (%.2fx) | ANE stand-in %.2f ms | verifier=%@",
                         gb, specRate, soloRate, specRate / max(0.01, soloRate),
-                        aneMs / Double(max(1, cycles)), parity ? "100% MATCH" : "MISMATCH"
+                        aneMs / Double(max(1, cycles)), parity ? "OK" : "MISMATCH"
                     )
                     self?.serveRunning = false
                 }
@@ -486,27 +548,61 @@ final class AppState: ObservableObject {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
         proc.arguments = [scriptPath, "--mode", mode, "--port", "8089", "--cache-limit-mb", "64"]
+        var env = ProcessInfo.processInfo.environment
+        let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
+        proc.environment = env
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
-        // Always drain stdout/stderr so the child server can never deadlock on a full 64 KB pipe buffer.
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+        final class LogTail: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _lastLine = ""
+            func append(_ s: String) {
+                let lines = s.split(whereSeparator: \.isNewline)
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                guard let last = lines.last else { return }
+                lock.withLock { _lastLine = last }
+            }
+            var lastLine: String { lock.withLock { _lastLine } }
         }
-        proc.terminationHandler = { [weak self] _ in
+        let logTail = LogTail()
+        // Drain stdout/stderr so the server never deadlocks, and surface startup progress/errors live in chatStatus.
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            logTail.append(chunk)
+            let latest = logTail.lastLine
+            if !latest.isEmpty {
+                Task { @MainActor in
+                    if self?.chatServerRunning == false {
+                        self?.chatStatus = latest
+                    }
+                }
+            }
+        }
+        proc.terminationHandler = { [weak self] p in
             pipe.fileHandleForReading.readabilityHandler = nil
+            let errLine = logTail.lastLine
+            let code = p.terminationStatus
             Task { @MainActor in
                 self?.chatServerRunning = false
                 self?.chatServerHasDrafter = false
-                self?.chatStatus = "Muse 30B server stopped."
+                if code != 0 && !errLine.isEmpty {
+                    self?.chatStatus = "Server failed (exit \(code)): \(errLine)"
+                } else {
+                    self?.chatStatus = "Muse 30B server stopped."
+                }
             }
         }
         do {
             try proc.run()
             self.chatServerProcess = proc
-            // Poll /health until weights finish loading (~5-15s)
+            // Poll /health until weights finish loading (exits early if process stops or fails)
             Task {
-                for _ in 0..<60 {
+                for _ in 0..<240 {
+                    if !proc.isRunning { return }
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     if let (data, resp) = try? await URLSession.shared.data(from: self.chatHealthURL),
                        let http = resp as? HTTPURLResponse, http.statusCode == 200
@@ -516,7 +612,9 @@ final class AppState: ObservableObject {
                         let hasDrafter = (info["drafter_loaded"] as? Bool) ?? (activeMode == "dflash")
                         let activeGB = (info["active_gb"] as? Double)
                         let cacheGB = (info["cache_gb"] as? Double)
-                        let ramText = activeGB.map { String(format: " · %.2f GB RAM (cache %.2f GB)", $0, cacheGB ?? 0.0) } ?? ""
+                        let swapMB = (info["swap_used_mb"] as? Double)
+                        let swapText = swapMB.map { String(format: ", swap %.0f MB", $0) } ?? ""
+                        let ramText = activeGB.map { String(format: " · %.2f GB RAM (cache %.2f GB%@)", $0, cacheGB ?? 0.0, swapText) } ?? ""
                         await MainActor.run {
                             self.chatServerRunning = true
                             self.chatServerHasDrafter = hasDrafter
@@ -527,7 +625,8 @@ final class AppState: ObservableObject {
                 }
                 await MainActor.run {
                     if !self.chatServerRunning {
-                        self.chatStatus = "Still loading Muse Glimmer 30B weights (or check Terminal logs)..."
+                        let tail = logTail.lastLine
+                        self.chatStatus = tail.isEmpty ? "Still loading Muse Glimmer 30B weights (or check Terminal logs)..." : "Still loading: \(tail)"
                     }
                 }
             }
@@ -638,6 +737,7 @@ final class AppState: ObservableObject {
                     let avgAcc = metrics["avg_accepted_per_cycle"] as? Double
                     let activeGB = metrics["active_gb"] as? Double
                     let cacheGB = metrics["cache_gb"] as? Double
+                    let swapMB = metrics["swap_used_mb"] as? Double
 
                     var stats: String
                     if genToks <= 1 && tps == 0 {
@@ -661,9 +761,10 @@ final class AppState: ObservableObject {
                             self.chatServerHasDrafter = true
                         }
                         if let agb = activeGB {
+                            let swapText = swapMB.map { String(format: ", swap %.0f MB", $0) } ?? ""
                             self.chatStatus = String(
-                                format: "Muse Glimmer 1.5 (30B) READY (%@) · %.2f GB RAM (cache %.2f GB)",
-                                modeUsed, agb, cacheGB ?? 0.0
+                                format: "Muse Glimmer 1.5 (30B) READY (%@) · %.2f GB RAM (cache %.2f GB%@)",
+                                modeUsed, agb, cacheGB ?? 0.0, swapText
                             )
                         }
                     }

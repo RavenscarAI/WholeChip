@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Foundation
 import Reference
 
@@ -109,13 +112,25 @@ public final class TokenDataset: @unchecked Sendable {
         self.valStart = min(split, max(0, tokens.count - 512))
     }
 
-    public func batch(step: Int, microBatchIndex: Int, seq: Int, validation: Bool = false) -> (inputs: [Int], targets: [Int]) {
+    public func batch(
+        step: Int,
+        microBatchIndex: Int,
+        seq: Int,
+        sequencesPerStep: Int = 1,
+        validation: Bool = false
+    ) -> (inputs: [Int], targets: [Int]) {
         let base = validation ? valStart : 0
         let span = max(1, (validation ? (tokens.count - valStart) : trainCount) - seq - 1)
-        let strideStep = (step * 7 + microBatchIndex) * seq
+        let effectiveStepStride = max(1, sequencesPerStep)
+        let strideStep = (step * effectiveStepStride + microBatchIndex) * seq
         let offset = base + (strideStep % span)
         let inputs = Array(tokens[offset..<(offset + seq)])
         let targets = Array(tokens[(offset + 1)..<(offset + 1 + seq)])
         return (inputs, targets)
+    }
+
+    /// Number of non-overlapping validation sequences available in the held-out 5% split.
+    public func validationSequenceCount(seq: Int) -> Int {
+        max(1, (tokens.count - valStart - 1) / max(1, seq))
     }
 }

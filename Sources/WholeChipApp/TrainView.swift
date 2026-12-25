@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Charts
 import HybridEngine
 import SwiftUI
@@ -131,7 +134,7 @@ struct TrainView: View {
                     TelemetryCard(
                         title: "ETA / Drift",
                         value: state.etaSeconds.map { String(format: "%.1fs left", $0) } ?? (state.isRunning ? "..." : "Idle"),
-                        subtitle: state.entries.last(where: { $0.driftCosine != nil })?.driftCosine.map { String(format: "Drift cos %.5f", $0) } ?? "Rule-5 guard active",
+                        subtitle: state.entries.last(where: { $0.driftCosine != nil })?.driftCosine.map { String(format: "Drift cos %.5f", $0) } ?? "NaN/Inf guard active",
                         accent: WholeChipTheme.violet
                     )
                 }

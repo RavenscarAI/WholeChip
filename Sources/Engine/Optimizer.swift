@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Accelerate
 import Foundation
 import Reference
@@ -87,7 +90,7 @@ public struct AdamWOptimizer: Sendable {
     public init(
         learningRate: Float = 3e-4,
         beta1: Float = 0.9,
-        beta2: Float = 0.999,
+        beta2: Float = 0.95,
         eps: Float = 1e-8,
         weightDecay: Float = 0.01,
         lossScale: LossScaleConfig = LossScaleConfig(scale: 1.0)

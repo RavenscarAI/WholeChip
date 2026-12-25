@@ -1,30 +1,42 @@
-# WholeChip Commercial Dual License — Ravenscar AI
+# WholeChip Licensing — Open-Source (AGPL-3.0) & Commercial License
 
-Copyright (c) 2026 Ravenscar AI. All rights reserved.
+Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI). All rights reserved.
 
-**WholeChip** (`https://github.com/RavenscarAI/WholeChip`) is dual-licensed by **Ravenscar AI**:
+**WholeChip** (`https://github.com/RavenscarAI/WholeChip`) is dual-licensed by **Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI)** under:
 
-## 1. Open-Source License (GNU AGPL-3.0)
-You may freely use, study, modify, benchmark, and redistribute WholeChip under the terms of the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [LICENSE](LICENSE)).
+1. **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE), or
+2. **Ravenscar AI Commercial License** — available directly from Ravenscar AI for organizations that want to use or distribute WholeChip without AGPL-3.0 copyleft obligations.
 
-Under AGPL-3.0, this is completely free for:
-- Open-source projects released under a compatible AGPL-3.0 license
-- Academic research, education, and reproducible public benchmarking
-- Personal local evaluation and experimentation
+---
 
-If you modify WholeChip or embed it in a software product or network/cloud service (including internal SaaS or hosted inference/training APIs), AGPL-3.0 requires you to make the complete corresponding source code of your application publicly available under AGPL-3.0.
+## 1. GNU AGPL-3.0 (Open Source)
 
-## 2. Ravenscar AI Commercial License (No AGPL-3.0 Disclosure Required)
-If you want to use WholeChip inside a **proprietary closed-source product, commercial macOS/iOS app, private enterprise SaaS/API, or multi-node Mac Studio cluster** without AGPL-3.0 source-disclosure obligations, you must purchase a **Ravenscar AI Commercial License**.
+You may use, study, modify, and redistribute WholeChip — including for commercial, academic, or personal purposes — under the full terms of the **GNU Affero General Public License v3.0** ([LICENSE](LICENSE)).
 
-Commercial licenses include:
-- **Commercial Embed License:** Right to bundle WholeChip's Metal 4.1 FP8 NAX, Direct-Device FlashAttention-2, ANE‖GPU distillation, and quantized serving engines inside proprietary software or cloud APIs.
-- **WholeChip Cluster (Enterprise):** Priority access to multi-node Thunderbolt 5 RDMA distributed training & distillation across tethered 512 GB Mac Studio clusters (2 TB–16 TB unified memory).
-- **Custom Engineering & Distillation Pilots:** Direct engineering support from Ravenscar AI for custom model distillation, kernel optimization, and private on-premise Mac cluster deployment.
+In plain summary *(the verbatim text in [LICENSE](LICENSE) governs in all cases)*:
+- If you distribute WholeChip or modified versions of it, you must license the combined work under AGPL-3.0 and provide the corresponding source code.
+- If you modify WholeChip and make it available to users over a network (Section 13 of AGPL-3.0), you must offer those users an opportunity to receive the corresponding source code of your modified version under AGPL-3.0.
 
-## How to License or Book a Pilot
-- **Website:** https://ravenscar.ai/wholechip
+---
+
+## 2. Ravenscar AI Commercial License
+
+A commercial license grants a separate, non-AGPL right from **Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI)** to integrate WholeChip's Swift, Metal 4.1 FP8 NAX, and Apple Neural Engine components into proprietary closed-source software, native macOS applications, or private hosted services without AGPL-3.0 source-disclosure obligations.
+
+Available commercial engagements:
+- **Commercial Software License:** Closed-source embedding rights for the WholeChip training, distillation, and hardware probe libraries in this repository.
+- **Custom Apple Silicon Engineering:** Contract kernel engineering, FP8 training integration, and private on-premise Apple Silicon optimization engagements.
+
+### Third-Party Components Not Covered by a WholeChip Commercial License
+A commercial license from Ravenscar AI covers **only** original WholeChip source code owned by Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI). It does **not** grant rights to:
+- Apple private frameworks (`AppleNeuralEngine.framework`, `Espresso.framework`) or macOS system software (WholeChip resolves these dynamically at runtime; Apple Inc. may modify or remove private interfaces in any macOS release, and App Store distribution is not supported for private-framework targets).
+- Third-party open-source dependencies or model weights referenced by optional scripts (`MLX`, `mlx-lm`, Meta's Muse Glimmer 1.5, NetProjects' LayerFit™ TCQ builds, or Sushi), which remain governed by their respective licenses (see [CREDITS.md](CREDITS.md)).
+
+---
+
+## Licensing & Engineering Inquiries
+
 - **Email:** hello@ravenscar.ai
-- **GitHub Organization:** https://github.com/RavenscarAI
-- **X (Twitter):** https://x.com/RavenscarAI (`@RavenscarAI`)
-- **LinkedIn:** Ravenscar AI
+- **Project Page:** https://ravenscar.ai/wholechip
+- **GitHub:** https://github.com/RavenscarAI/WholeChip
+- **X:** https://x.com/RavenscarAI (`@RavenscarAI`)

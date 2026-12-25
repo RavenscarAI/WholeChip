@@ -21,6 +21,11 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN" "$APP_DIR/Contents/MacOS/WholeChip"
 chmod +x "$APP_DIR/Contents/MacOS/WholeChip"
 
+# Bundle helper scripts inside the app so moving WholeChip.app (e.g. to /Applications) still works.
+mkdir -p "$APP_DIR/Contents/Resources/scripts"
+cp "$ROOT/scripts/muse_glimmer_chat.py" "$ROOT/scripts/muse-server.sh" "$ROOT/scripts/muse-chat.sh" "$ROOT/scripts/requirements.txt" "$APP_DIR/Contents/Resources/scripts/"
+chmod +x "$APP_DIR/Contents/Resources/scripts/muse-server.sh" "$APP_DIR/Contents/Resources/scripts/muse-chat.sh"
+
 # Generate bespoke WholeChip obsidian-and-gold macOS AppIcon.icns directly (no iconutil quirks)
 swift - "$APP_DIR/Contents/Resources/AppIcon.icns" <<'SWIFT'
 import AppKit
@@ -76,8 +81,8 @@ func renderPNG(px: Int) -> Data {
 }
 
 let chunks: [(String, Int)] = [
-    ("ic11", 32), ("ic12", 64), ("ic07", 128), ("ic13", 256),
-    ("ic08", 256), ("ic14", 512), ("ic09", 512), ("ic10", 1024),
+    ("icp4", 16), ("icp5", 32), ("ic11", 32), ("ic12", 64), ("ic07", 128),
+    ("ic13", 256), ("ic08", 256), ("ic14", 512), ("ic09", 512), ("ic10", 1024),
 ]
 var body = Data()
 for (fourcc, px) in chunks {
@@ -106,13 +111,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>ai.ravenscar.wholechip</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleExecutable</key>
   <string>WholeChip</string>
   <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
+  <string>AppIcon.icns</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
@@ -124,4 +129,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --deep --sign - "$APP_DIR"
+touch "$APP_DIR" "$APP_DIR/Contents/Info.plist" "$APP_DIR/Contents/Resources/AppIcon.icns"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" 2>/dev/null || true
 echo "Built & signed app bundle: $APP_DIR ($(file -b "$APP_DIR/Contents/MacOS/WholeChip"))"

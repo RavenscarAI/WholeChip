@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+
 import Accelerate
 import Bridge
 import Foundation
@@ -15,6 +18,7 @@ struct WholeChipTrial: Codable, Sendable {
     let allANE: Double
     let allCPU: Double
     let allTotal: Double
+    let fp16NAXSoloTFLOPS: Double?
     let fp8NAXSoloTFLOPS: Double?
     let fp8NAXPlusAneTotal: Double?
     let fp8NAXAllThreeTotal: Double?
@@ -33,6 +37,7 @@ struct WholeChipReport: Codable, Sendable {
     let medianAllThree: Double
     let multiplierGPUPlusANE: Double
     let multiplierAllThree: Double
+    let medianFP16NAXSolo: Double?
     let medianFP8NAXSolo: Double?
     let medianFP8NAXPlusANE: Double?
     let medianFP8NAXAllThree: Double?
@@ -53,22 +58,27 @@ struct WholeChipReport: Codable, Sendable {
         lines.append(String(format: "| CPU Solo (Accelerate AMX/SME fp32 1024^3) | %.2f | %.2fx |", medianCPUSolo, medianCPUSolo / medianGPUSolo))
         lines.append(String(format: "| ANE Solo (Door 1 fp16 4x conv 2048x2048x256) | %.2f | %.2fx |", medianANESolo, medianANESolo / medianGPUSolo))
         lines.append(String(format: "| GPU Solo (Metal MPS fp16 4x 2048^3) | %.2f | 1.00x |", medianGPUSolo))
+        if let f16 = medianFP16NAXSolo {
+            lines.append(String(format: "| GPU Solo (Metal 4.1 NAX matmul2d fp16 4x 4096^3 control) | %.2f | %.2fx |", f16, f16 / medianGPUSolo))
+        }
         lines.append(String(format: "| **FP16 GPU + ANE Simultaneous** | **%.2f** | **%.2fx** |", medianGPUPlusANE, multiplierGPUPlusANE))
         lines.append(String(format: "| **FP16 GPU + ANE + CPU Simultaneous** | **%.2f** | **%.2fx** |", medianAllThree, multiplierAllThree))
         if let fSolo = medianFP8NAXSolo, let fGA = medianFP8NAXPlusANE, let fAll = medianFP8NAXAllThree, let fMult = multiplierFP8NAXAllThreeVsFP16GPU {
-            lines.append(String(format: "| Metal 4.1 NAX FP8 Solo (E4M3 64x128 hardware matrix unit) | %.2f | %.2fx |", fSolo, fSolo / medianGPUSolo))
+            lines.append(String(format: "| Metal 4.1 NAX FP8 Solo (E4M3 64x128 4x 4096^3) | %.2f | %.2fx |", fSolo, fSolo / medianGPUSolo))
             lines.append(String(format: "| **Metal 4.1 NAX FP8 + ANE Simultaneous** | **%.2f** | **%.2fx** |", fGA, fGA / medianGPUSolo))
             lines.append(String(format: "| **Metal 4.1 NAX FP8 + ANE + CPU Whole-Chip Simultaneous** | **%.2f** | **%.2fx** |", fAll, fMult))
         }
         lines.append("")
         lines.append("## Per-trial breakdown")
         lines.append("")
-        lines.append("| Trial | GPU FP16 | ANE | CPU | FP16 G+A+C | NAX FP8 Solo | NAX FP8+ANE+CPU |")
-        lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        lines.append("| Trial | MPS FP16 | NAX FP16 4096^3 | ANE | CPU | FP16 G+A+C | NAX FP8 4096^3 | NAX FP8+ANE+CPU |")
+        lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for (idx, t) in trials.enumerated() {
             lines.append(String(
-                format: "| %d | %.2f | %.2f | %.2f | **%.2f** | %@ | **%@** |",
-                idx + 1, t.gpuSoloTFLOPS, t.aneSoloTFLOPS, t.cpuSoloTFLOPS, t.allTotal,
+                format: "| %d | %.2f | %@ | %.2f | %.2f | **%.2f** | %@ | **%@** |",
+                idx + 1, t.gpuSoloTFLOPS,
+                t.fp16NAXSoloTFLOPS.map { String(format: "%.2f", $0) } ?? "n/a",
+                t.aneSoloTFLOPS, t.cpuSoloTFLOPS, t.allTotal,
                 t.fp8NAXSoloTFLOPS.map { String(format: "%.2f", $0) } ?? "n/a",
                 t.fp8NAXAllThreeTotal.map { String(format: "%.2f", $0) } ?? "n/a"
             ))
@@ -193,16 +203,33 @@ enum WholeChipBench {
             return (Double(iters) * cpuFlopsPerCall) / (nowSec() - t0) * 1e-12
         }
 
-        // Optional Metal 4.1 Hardware FP8 (E4M3) NAX 4096^3 pipeline (~36.6 TFLOPS on Apple M6!)
+        // Optional Metal 4.1 NAX 4096^3 kernels: IDENTICAL matmul2d (64x128, sg=4) for both FP16 control and FP8 E4M3.
+        let fp16NAXWorker: (() -> Double)?
         let fp8NAXWorker: (() -> Double)?
         if let v41 = MTLLanguageVersion(rawValue: 0x40001) {
-            let mslFP8 = """
+            let mslNAX = """
             #include <metal_stdlib>
             #include <metal_packed_numeric>
             #include <metal_tensor>
             #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
             using namespace metal;
             using namespace mpp::tensor_ops;
+            kernel void wc_nax_fp16(
+                device half* A_ptr [[buffer(0)]], device half* B_ptr [[buffer(1)]],
+                device half* C_ptr [[buffer(2)]], constant uint3& d [[buffer(3)]],
+                uint2 tgid [[threadgroup_position_in_grid]]
+            ) {
+                int M = int(d.x), N = int(d.y), K = int(d.z);
+                auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(A_ptr, dextents<int32_t, 2>(K, M));
+                auto B = tensor<device half, dextents<int32_t, 2>, tensor_inline>(B_ptr, dextents<int32_t, 2>(K, N));
+                auto C = tensor<device half, dextents<int32_t, 2>, tensor_inline>(C_ptr, dextents<int32_t, 2>(N, M));
+                constexpr auto desc = matmul2d_descriptor(64, 128, static_cast<int>(dynamic_extent), false, true, true);
+                matmul2d<desc, execution_simdgroups<4>> op;
+                auto mA = A.template slice<dynamic_extent, 64>(0, int(tgid.y) * 64);
+                auto mB = B.template slice<dynamic_extent, 128>(0, int(tgid.x) * 128);
+                auto mC = C.template slice<128, 64>(int(tgid.x) * 128, int(tgid.y) * 64);
+                op.run(mA, mB, mC);
+            }
             kernel void wc_nax_fp8(
                 device uchar* A_ptr [[buffer(0)]], device uchar* B_ptr [[buffer(1)]],
                 device half* C_ptr [[buffer(2)]], constant uint3& d [[buffer(3)]],
@@ -221,46 +248,53 @@ enum WholeChipBench {
             }
             """
             let o41 = MTLCompileOptions(); o41.languageVersion = v41
-            if let lib41 = try? device.makeLibrary(source: mslFP8, options: o41),
-               let fn41 = lib41.makeFunction(name: "wc_nax_fp8"),
-               let pipe41 = try? device.makeComputePipelineState(function: fn41),
-               let fA = device.makeBuffer(length: 4096 * 4096, options: .storageModeShared),
-               let fB = device.makeBuffer(length: 4096 * 4096, options: .storageModeShared),
+            if let lib41 = try? device.makeLibrary(source: mslNAX, options: o41),
+               let fn16 = lib41.makeFunction(name: "wc_nax_fp16"),
+               let pipe16 = try? device.makeComputePipelineState(function: fn16),
+               let fn8 = lib41.makeFunction(name: "wc_nax_fp8"),
+               let pipe8 = try? device.makeComputePipelineState(function: fn8),
+               let fA = device.makeBuffer(length: 4096 * 4096 * 2, options: .storageModeShared),
+               let fB = device.makeBuffer(length: 4096 * 4096 * 2, options: .storageModeShared),
                let fC = device.makeBuffer(length: 4096 * 4096 * 2, options: .storageModeShared)
             {
                 memset(fA.contents(), 0x38, fA.length); memset(fB.contents(), 0x38, fB.length)
-                let fp8FlopsPerCmd = 4.0 * 2.0 * 4096.0 * 4096.0 * 4096.0
-                fp8NAXWorker = {
-                    var dims = SIMD3<UInt32>(4096, 4096, 4096)
-                    let t0 = nowSec(), deadline = t0 + durationSec
-                    var iters = 0
-                    while nowSec() < deadline {
-                        autoreleasepool {
-                            if let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() {
-                                enc.setComputePipelineState(pipe41)
-                                enc.setBuffer(fA, offset: 0, index: 0); enc.setBuffer(fB, offset: 0, index: 1)
-                                enc.setBuffer(fC, offset: 0, index: 2); enc.setBytes(&dims, length: 12, index: 3)
-                                for _ in 0..<4 {
-                                    enc.dispatchThreadgroups(MTLSize(width: 4096 / 128, height: 4096 / 64, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                let flopsPerCmd = 4.0 * 2.0 * 4096.0 * 4096.0 * 4096.0
+                func makeWorker(_ pipe: MTLComputePipelineState) -> () -> Double {
+                    return {
+                        var dims = SIMD3<UInt32>(4096, 4096, 4096)
+                        let t0 = nowSec(), deadline = t0 + durationSec
+                        var iters = 0
+                        while nowSec() < deadline {
+                            autoreleasepool {
+                                if let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() {
+                                    enc.setComputePipelineState(pipe)
+                                    enc.setBuffer(fA, offset: 0, index: 0); enc.setBuffer(fB, offset: 0, index: 1)
+                                    enc.setBuffer(fC, offset: 0, index: 2); enc.setBytes(&dims, length: 12, index: 3)
+                                    for _ in 0..<4 {
+                                        enc.dispatchThreadgroups(MTLSize(width: 4096 / 128, height: 4096 / 64, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                    }
+                                    enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
                                 }
-                                enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
                             }
+                            iters += 1
                         }
-                        iters += 1
+                        return (Double(iters) * flopsPerCmd) / (nowSec() - t0) * 1e-12
                     }
-                    return (Double(iters) * fp8FlopsPerCmd) / (nowSec() - t0) * 1e-12
                 }
-            } else { fp8NAXWorker = nil }
-        } else { fp8NAXWorker = nil }
+                fp16NAXWorker = makeWorker(pipe16)
+                fp8NAXWorker = makeWorker(pipe8)
+            } else { fp16NAXWorker = nil; fp8NAXWorker = nil }
+        } else { fp16NAXWorker = nil; fp8NAXWorker = nil }
 
         // Unchecked sendable holder for dedicated single-queue workers
         struct Workers: @unchecked Sendable {
             let runGPU: () -> Double
             let runANE: () -> Double
             let runCPU: () -> Double
+            let runFP16NAX: (() -> Double)?
             let runFP8: (() -> Double)?
         }
-        let workers = Workers(runGPU: runGPU, runANE: runANE, runCPU: runCPU, runFP8: fp8NAXWorker)
+        let workers = Workers(runGPU: runGPU, runANE: runANE, runCPU: runCPU, runFP16NAX: fp16NAXWorker, runFP8: fp8NAXWorker)
         final class Box: @unchecked Sendable { var value: Double = 0 }
         let qGPU = DispatchQueue(label: "rnb.bench.gpu")
         let qANE = DispatchQueue(label: "rnb.bench.ane")
@@ -285,6 +319,7 @@ enum WholeChipBench {
             grp2.enter(); qCPU.async { bC2.value = workers.runCPU(); grp2.leave() }
             grp2.wait()
 
+            let fp16NAXSolo = workers.runFP16NAX?()
             var fp8Solo: Double? = nil
             var fp8GA: Double? = nil
             var fp8All: Double? = nil
@@ -317,15 +352,17 @@ enum WholeChipBench {
                 allANE: bA2.value,
                 allCPU: bC2.value,
                 allTotal: bG2.value + bA2.value + bC2.value,
+                fp16NAXSoloTFLOPS: fp16NAXSolo,
                 fp8NAXSoloTFLOPS: fp8Solo,
                 fp8NAXPlusAneTotal: fp8GA,
                 fp8NAXAllThreeTotal: fp8All
             )
             trials.append(trial)
-            let fp8Msg = fp8All.map { String(format: " | NAX FP8=%.2f -> FP8+A+C=%.2f (%.2fx vs FP16 GPU!)", fp8Solo ?? 0, $0, $0 / gSolo) } ?? ""
+            let fp16NAXMsg = fp16NAXSolo.map { String(format: " | NAX FP16=%.2f", $0) } ?? ""
+            let fp8Msg = fp8All.map { String(format: " | NAX FP8=%.2f -> FP8+A+C=%.2f (%.2fx vs MPS FP16)", fp8Solo ?? 0, $0, $0 / gSolo) } ?? ""
             print(String(
-                format: "  Trial %d/%d: Solo G=%.2f A=%.2f C=%.2f | G+A=%.2f (%.2fx) | G+A+C=%.2f (%.2fx)%@",
-                idx, count, gSolo, aSolo, cSolo,
+                format: "  Trial %d/%d: Solo MPS=%.2f%@ A=%.2f C=%.2f | G+A=%.2f (%.2fx) | G+A+C=%.2f (%.2fx)%@",
+                idx, count, gSolo, fp16NAXMsg, aSolo, cSolo,
                 trial.gpuPlusAneTotal, trial.gpuPlusAneTotal / gSolo,
                 trial.allTotal, trial.allTotal / gSolo, fp8Msg
             ))
@@ -336,9 +373,11 @@ enum WholeChipBench {
         let medC = median(trials.map(\.cpuSoloTFLOPS))
         let medGA = median(trials.map(\.gpuPlusAneTotal))
         let medAll = median(trials.map(\.allTotal))
+        let fp16NAXSolos = trials.compactMap(\.fp16NAXSoloTFLOPS)
         let fp8Solos = trials.compactMap(\.fp8NAXSoloTFLOPS)
         let fp8GAs = trials.compactMap(\.fp8NAXPlusAneTotal)
         let fp8Alls = trials.compactMap(\.fp8NAXAllThreeTotal)
+        let medFP16NAXS = fp16NAXSolos.isEmpty ? nil : median(fp16NAXSolos)
         let medFP8S = fp8Solos.isEmpty ? nil : median(fp8Solos)
         let medFP8GA = fp8GAs.isEmpty ? nil : median(fp8GAs)
         let medFP8All = fp8Alls.isEmpty ? nil : median(fp8Alls)
@@ -356,6 +395,7 @@ enum WholeChipBench {
             medianAllThree: medAll,
             multiplierGPUPlusANE: medGA / medG,
             multiplierAllThree: medAll / medG,
+            medianFP16NAXSolo: medFP16NAXS,
             medianFP8NAXSolo: medFP8S,
             medianFP8NAXPlusANE: medFP8GA,
             medianFP8NAXAllThree: medFP8All,
