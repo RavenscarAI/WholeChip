@@ -1,0 +1,348 @@
+import Accelerate
+import BridgeObjC
+import Foundation
+import IOSurface
+
+/// Default paths for Apple's private frameworks (resolved dynamically at runtime).
+public enum PrivateFrameworkPath {
+    public static let appleNeuralEngine =
+        "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine"
+    public static let espresso =
+        "/System/Library/PrivateFrameworks/Espresso.framework/Espresso"
+}
+
+/// Helper for encoding MIL `BLOBFILE` payloads with the 128-byte header layout.
+public enum BlobFile {
+    public static let headerSize = 128
+    public static let milOffset: UInt64 = 64
+
+    /// Builds a 128-byte header + IEEE 754 binary16 payload from fp32 values.
+    public static func encodeFloat16(from values: [Float]) -> Data {
+        encodeMultipleFloat16([values]).data
+    }
+
+    /// Packs multiple fp16 weight tensors into a SINGLE `BLOBFILE` (avoiding macOS 27.2's
+    /// single-weight-file limit) and returns the file data plus each tensor's `BLOBFILE` chunk offset.
+    public static func encodeMultipleFloat16(_ tensors: [[Float]]) -> (data: Data, offsets: [UInt64]) {
+        // 64-byte file header, followed by 64-byte-aligned chunks (64-byte chunk header + fp16 payload)
+        let fileHeaderSize = 64
+        let chunkHeaderSize = 64
+        func align64(_ n: Int) -> Int { (n + 63) & ~63 }
+
+        var offsets: [UInt64] = []
+        var totalBytes = fileHeaderSize
+        for (idx, t) in tensors.enumerated() {
+            offsets.append(UInt64(totalBytes))
+            let rawBytes = t.count * MemoryLayout<Float16>.stride
+            let advance = (idx + 1 < tensors.count) ? align64(rawBytes) : rawBytes
+            totalBytes += chunkHeaderSize + advance
+        }
+
+        var data = Data(count: totalBytes)
+        data.withUnsafeMutableBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            bytes[0] = 0x01
+            bytes[4] = 0x02
+            guard let dstBase = raw.baseAddress else { return }
+
+            for (idx, values) in tensors.enumerated() {
+                let chunkOff = Int(offsets[idx])
+                let payloadOff = chunkOff + chunkHeaderSize
+                let payloadBytes = values.count * MemoryLayout<Float16>.stride
+                raw.storeBytes(of: UInt32(0xDEADBEEF).littleEndian, toByteOffset: chunkOff + 0, as: UInt32.self)
+                bytes[chunkOff + 4] = 0x01
+                raw.storeBytes(of: UInt32(payloadBytes).littleEndian, toByteOffset: chunkOff + 8, as: UInt32.self)
+                raw.storeBytes(of: UInt32(payloadOff).littleEndian, toByteOffset: chunkOff + 16, as: UInt32.self)
+
+                if !values.isEmpty {
+                    values.withUnsafeBufferPointer { src in
+                        guard let srcPtr = src.baseAddress else { return }
+                        var sBuf = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: srcPtr),
+                            height: 1, width: vImagePixelCount(values.count),
+                            rowBytes: values.count * 4
+                        )
+                        var dBuf = vImage_Buffer(
+                            data: dstBase.advanced(by: payloadOff),
+                            height: 1, width: vImagePixelCount(values.count),
+                            rowBytes: payloadBytes
+                        )
+                        vImageConvert_PlanarFtoPlanar16F(&sBuf, &dBuf, 0)
+                    }
+                }
+            }
+        }
+        return (data, offsets)
+    }
+}
+
+/// Safe owning wrapper around a 1D byte-addressed `IOSurfaceRef`.
+public final class IOSurfaceBuffer {
+    public let surface: IOSurfaceRef
+    public let byteCount: Int
+
+    public init(byteCount: Int) throws(BridgeError) {
+        guard byteCount > 0 else {
+            throw .surfaceAllocationFailed(byteCount: byteCount)
+        }
+        let props: [String: Any] = [
+            kIOSurfaceWidth as String: byteCount,
+            kIOSurfaceHeight as String: 1,
+            kIOSurfaceBytesPerElement as String: 1,
+            kIOSurfaceBytesPerRow as String: byteCount,
+            kIOSurfaceAllocSize as String: byteCount,
+            kIOSurfacePixelFormat as String: 0,
+        ]
+        guard let surf = IOSurfaceCreate(props as CFDictionary) else {
+            throw .surfaceAllocationFailed(byteCount: byteCount)
+        }
+        self.surface = surf
+        self.byteCount = byteCount
+    }
+
+    public func writeFloat32(_ values: [Float]) throws(BridgeError) {
+        let needed = values.count * MemoryLayout<Float>.stride
+        guard needed <= byteCount else {
+            throw .bufferSizeMismatch(expected: byteCount, actual: needed)
+        }
+        IOSurfaceLock(surface, [], nil)
+        defer { IOSurfaceUnlock(surface, [], nil) }
+        let base = IOSurfaceGetBaseAddress(surface)
+        base.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+        values.withUnsafeBytes { src in
+            guard let srcBase = src.baseAddress else { return }
+            base.copyMemory(from: srcBase, byteCount: needed)
+        }
+    }
+
+    public func readFloat32(count: Int) throws(BridgeError) -> [Float] {
+        let needed = count * MemoryLayout<Float>.stride
+        guard needed <= byteCount else {
+            throw .bufferSizeMismatch(expected: byteCount, actual: needed)
+        }
+        IOSurfaceLock(surface, .readOnly, nil)
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let base = IOSurfaceGetBaseAddress(surface)
+        var out = [Float](repeating: 0, count: count)
+        out.withUnsafeMutableBytes { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            dstBase.copyMemory(from: base, byteCount: needed)
+        }
+        return out
+    }
+
+    public func writeRawBytes(from src: UnsafeRawPointer, count needed: Int) throws(BridgeError) {
+        guard needed <= byteCount else {
+            throw .bufferSizeMismatch(expected: byteCount, actual: needed)
+        }
+        IOSurfaceLock(surface, [], nil)
+        defer { IOSurfaceUnlock(surface, [], nil) }
+        let base = IOSurfaceGetBaseAddress(surface)
+        if needed > 0 {
+            base.copyMemory(from: src, byteCount: needed)
+        }
+        if needed < byteCount {
+            base.advanced(by: needed).initializeMemory(as: UInt8.self, repeating: 0, count: byteCount - needed)
+        }
+    }
+
+    public func writeFloat16(from values: [Float]) throws(BridgeError) {
+        let needed = values.count * MemoryLayout<UInt16>.stride
+        guard needed <= byteCount else {
+            throw .bufferSizeMismatch(expected: byteCount, actual: needed)
+        }
+        IOSurfaceLock(surface, [], nil)
+        defer { IOSurfaceUnlock(surface, [], nil) }
+        let base = IOSurfaceGetBaseAddress(surface)
+        if values.isEmpty { return }
+        values.withUnsafeBufferPointer { src in
+            guard let srcPtr = src.baseAddress else { return }
+            var srcBuf = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: srcPtr),
+                height: 1,
+                width: vImagePixelCount(values.count),
+                rowBytes: values.count * MemoryLayout<Float>.stride
+            )
+            var dstBuf = vImage_Buffer(
+                data: base,
+                height: 1,
+                width: vImagePixelCount(values.count),
+                rowBytes: needed
+            )
+            vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0)
+        }
+    }
+
+    public func readFloat16AsFloat32(count: Int) throws(BridgeError) -> [Float] {
+        let needed = count * MemoryLayout<UInt16>.stride
+        guard needed <= byteCount else {
+            throw .bufferSizeMismatch(expected: byteCount, actual: needed)
+        }
+        IOSurfaceLock(surface, .readOnly, nil)
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let base = IOSurfaceGetBaseAddress(surface)
+        var out = [Float](repeating: 0, count: count)
+        if count == 0 { return out }
+        out.withUnsafeMutableBufferPointer { dst in
+            guard let dstPtr = dst.baseAddress else { return }
+            var srcBuf = vImage_Buffer(
+                data: base,
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: needed
+            )
+            var dstBuf = vImage_Buffer(
+                data: dstPtr,
+                height: 1,
+                width: vImagePixelCount(count),
+                rowBytes: count * MemoryLayout<Float>.stride
+            )
+            vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+        }
+        return out
+    }
+}
+
+/// Door 1 (`AppleNeuralEngine.framework`) runtime probe and compiled program handle.
+public enum ANEBridge {
+    public static let defaultQoS: UInt32 = 21
+
+    /// Dynamically loads the framework and verifies required classes and selectors exist.
+    public static func verifyAvailability(
+        frameworkPath: String = PrivateFrameworkPath.appleNeuralEngine
+    ) throws(BridgeError) {
+        var missing: NSString?
+        var detail: NSString?
+        let status = rnb_probe_framework(frameworkPath, &missing, &detail)
+        if status != .OK {
+            throw mapStatus(status, frameworkPath: frameworkPath, missing: missing as String?, detail: detail as String?)
+        }
+    }
+
+    fileprivate static func mapStatus(
+        _ status: RNBStatus,
+        frameworkPath: String,
+        missing: String?,
+        detail: String?
+    ) -> BridgeError {
+        let msg = detail ?? "no detail"
+        let item = missing ?? "unknown"
+        switch status {
+        case .frameworkLoadFailed:
+            return .frameworkLoadFailed(path: frameworkPath, detail: msg)
+        case .classMissing:
+            return .classMissing(name: item, detail: msg)
+        case .selectorMissing:
+            return .selectorMissing(name: item, detail: msg)
+        case .descriptorFailed:
+            return .descriptorFailed(detail: msg)
+        case .modelCreateFailed:
+            return .modelCreateFailed(detail: msg)
+        case .tempDirFailed:
+            return .tempDirFailed(detail: msg)
+        case .compileFailed:
+            return .compileFailed(detail: msg)
+        case .loadFailed:
+            return .loadFailed(detail: msg)
+        case .requestFailed:
+            return .requestFailed(detail: msg)
+        case .evaluateFailed:
+            return .evaluateFailed(detail: msg)
+        case .unloadFailed:
+            return .unloadFailed(detail: msg)
+        default:
+            return .invalidState(detail: msg)
+        }
+    }
+}
+
+/// Compiled Door 1 in-memory model. Always unloads and cleans up its temp directory on deinit.
+public final class ANEModel {
+    private var handle: OpaquePointer?
+    private let qos: UInt32
+    private var isLoaded = false
+    public let tempDirectory: URL?
+
+    public init(
+        milText: String,
+        weights: [String: Data] = [:],
+        frameworkPath: String = PrivateFrameworkPath.appleNeuralEngine,
+        qos: UInt32 = ANEBridge.defaultQoS
+    ) throws(BridgeError) {
+        self.qos = qos
+        guard let milData = milText.data(using: .utf8) else {
+            throw .descriptorFailed(detail: "Could not UTF-8 encode MIL text")
+        }
+        var status: RNBStatus = .OK
+        var err: NSString?
+        guard let compiled = rnb_model_compile(frameworkPath, milData, weights, qos, &status, &err) else {
+            throw ANEBridge.mapStatus(status, frameworkPath: frameworkPath, missing: nil, detail: err as String?)
+        }
+        self.handle = compiled
+        if let dir = rnb_model_temp_dir(compiled) {
+            self.tempDirectory = URL(fileURLWithPath: dir)
+        } else {
+            self.tempDirectory = nil
+        }
+    }
+
+    public func load() throws(BridgeError) {
+        guard let handle else { throw .invalidState(detail: "Model handle released") }
+        var err: NSString?
+        let status = rnb_model_load(handle, qos, &err)
+        guard status == .OK else {
+            throw ANEBridge.mapStatus(status, frameworkPath: "", missing: nil, detail: err as String?)
+        }
+        isLoaded = true
+    }
+
+    public func evaluate(inputs: [IOSurfaceBuffer], outputs: [IOSurfaceBuffer]) throws(BridgeError) {
+        guard let handle else { throw .invalidState(detail: "Model handle released") }
+        guard isLoaded else { throw .invalidState(detail: "Model must be loaded before evaluate") }
+        let inVals = inputs.map { NSValue(pointer: Unmanaged.passUnretained($0.surface).toOpaque()) }
+        let outVals = outputs.map { NSValue(pointer: Unmanaged.passUnretained($0.surface).toOpaque()) }
+        var err: NSString?
+        let status = rnb_model_evaluate(handle, inVals, outVals, qos, &err)
+        guard status == .OK else {
+            throw ANEBridge.mapStatus(status, frameworkPath: "", missing: nil, detail: err as String?)
+        }
+    }
+
+    public func unload() throws(BridgeError) {
+        guard let handle else { return }
+        if !isLoaded { return }
+        var err: NSString?
+        let status = rnb_model_unload(handle, qos, &err)
+        isLoaded = false
+        guard status == .OK else {
+            throw ANEBridge.mapStatus(status, frameworkPath: "", missing: nil, detail: err as String?)
+        }
+    }
+
+    /// Overwrites a weight file inside the compiler temp directory (for stale-weight probing).
+    public func overwriteWeightFile(relativePath: String, with data: Data) throws(BridgeError) {
+        guard let tempDirectory else {
+            throw .invalidState(detail: "No temp directory recorded for model")
+        }
+        let target = tempDirectory.appendingPathComponent(relativePath)
+        do {
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: target, options: .atomic)
+        } catch {
+            throw .tempDirFailed(detail: error.localizedDescription)
+        }
+    }
+
+    deinit {
+        if let handle {
+            if isLoaded {
+                _ = rnb_model_unload(handle, qos, nil)
+            }
+            rnb_model_destroy(handle, true)
+            self.handle = nil
+        }
+    }
+}

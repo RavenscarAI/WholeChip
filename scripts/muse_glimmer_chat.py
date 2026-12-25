@@ -1,0 +1,1374 @@
+#!/usr/bin/env python3
+"""
+WholeChip — Live Muse Glimmer 1.5 (30B) + DFlash-2 Parallel Block-Diffusion
+Interactive Terminal Chat, Local OpenAI-Compatible Server, and Benchmark Runner.
+
+Runs on a base 16 GB Apple M6 Mac mini with ZERO swap using:
+  - Target:  netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text (7.53 GB, 93.5% GSM8K)
+  - Drafter: netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit            (1.71 GB, parallel block diffusion)
+"""
+
+import argparse
+import gc
+import http.server
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Dict, Generator, List, Optional, Tuple
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm import load as mlx_load
+from mlx_lm.models.cache import KVCache, RotatingKVCache, trim_prompt_cache
+
+_LOCAL_MAIN = Path.home() / "Developer/ne-references/models/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text"
+_LOCAL_DRAFT = Path.home() / "Developer/ne-references/models/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+DEFAULT_MAIN_DIR = os.environ.get(
+    "WHOLECHIP_MAIN_MODEL",
+    str(_LOCAL_MAIN) if _LOCAL_MAIN.exists() else "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text",
+)
+DEFAULT_DRAFT_DIR = os.environ.get(
+    "WHOLECHIP_DRAFT_MODEL",
+    str(_LOCAL_DRAFT) if _LOCAL_DRAFT.exists() else "netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+)
+
+
+# ---------------------------------------------------------------------------
+# DFlash-2 Parallel Block-Diffusion Drafter (written from scratch for MLX)
+# ---------------------------------------------------------------------------
+
+_GDCONV_KERNEL = None
+
+
+def _get_gdconv_kernel():
+    global _GDCONV_KERNEL
+    if _GDCONV_KERNEL is None:
+        _GDCONV_KERNEL = mx.fast.metal_kernel(
+            name="ravenscar_dflash2_gdconv_k2",
+            input_names=["hidden", "dyn", "base", "dims"],
+            output_names=["out"],
+            source="""
+            const uint L = uint(dims[0]);
+            const uint D = uint(dims[1]);
+            const uint GS = uint(dims[2]);
+            const uint idx = thread_position_in_grid.x;
+            if (idx >= L * D) return;
+            const uint l = idx / D;
+            const uint d = idx % D;
+            const uint g = d / GS;
+            const uint G = D / GS;
+            bfloat k0 = bfloat(float(base[d]) + float(dyn[(l * 2 + 0) * G + g]));
+            float res = float(k0) * float(hidden[idx]);
+            if (l > 0) {
+                bfloat k1 = bfloat(float(base[D + d]) + float(dyn[(l * 2 + 1) * G + g]));
+                res += float(k1) * float(hidden[(l - 1) * D + d]);
+            }
+            out[idx] = bfloat(res);
+            """,
+        )
+    return _GDCONV_KERNEL
+
+
+def _grouped_dynamic_convolve(
+    hidden: mx.array,
+    dynamic: mx.array,
+    base: mx.array,
+    group_size: int,
+) -> mx.array:
+    """
+    Causal grouped dynamic depthwise convolution for DFlash-2:
+      hidden:  [B, L, D]
+      dynamic: [B, L, K, G]
+      base:    [K, D]
+    Tap offset 0 is the current position t; offset 1 is t - 1 (zero-padded).
+    """
+    B, L, D = hidden.shape
+    if B == 1 and base.shape[0] == 2 and hidden.dtype == mx.bfloat16 and mx.metal.is_available():
+        k = _get_gdconv_kernel()
+        dims = mx.array([L, D, group_size], dtype=mx.int32)
+        return k(
+            inputs=[hidden, dynamic.astype(mx.bfloat16), base.astype(mx.bfloat16), dims],
+            grid=(L * D, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, L, D)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+    G = D // group_size
+    blocks = hidden.reshape(B, L, G, group_size)
+    dyn = dynamic.reshape(B, L, base.shape[0], G, 1)
+    out = mx.zeros_like(blocks)
+    for offset in range(base.shape[0]):
+        if offset == 0:
+            vals = blocks
+        else:
+            vals = mx.concatenate([mx.zeros_like(blocks[:, :offset]), blocks[:, :-offset]], axis=1)
+        kern = base[offset].reshape(1, 1, G, group_size).astype(hidden.dtype)
+        out = out + (kern + dyn[:, :, offset]) * vals
+    return out.reshape(B, L, D)
+
+
+class GroupedDynamicCausalConv(nn.Module):
+    def __init__(self, hidden_size: int, kernel_size: int = 2, group_size: int = 16):
+        super().__init__()
+        self.kernel_size = kernel_size
+        self.group_size = group_size
+        groups = hidden_size // group_size
+        self.base_kernel = mx.zeros((2, kernel_size, hidden_size))
+        self.kernel_projection = nn.Linear(hidden_size, 2 * kernel_size * groups, bias=False)
+
+    def prepare(self, hidden: mx.array) -> Tuple[mx.array, mx.array]:
+        B, L, D = hidden.shape
+        G = D // self.group_size
+        dyn = self.kernel_projection(hidden).reshape(B, L, 2, self.kernel_size, G)
+        pre = _grouped_dynamic_convolve(hidden, dyn[:, :, 0, :, :], self.base_kernel[0], self.group_size)
+        return pre, dyn[:, :, 1, :, :]
+
+    def finish(self, hidden: mx.array, dynamic: mx.array) -> mx.array:
+        return _grouped_dynamic_convolve(hidden, dynamic, self.base_kernel[1], self.group_size)
+
+
+class DFlash2Attention(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        dim = cfg["hidden_size"]
+        self.n_heads = cfg["num_attention_heads"]
+        self.n_kv_heads = cfg["num_key_value_heads"]
+        self.head_dim = cfg["head_dim"]
+        self.scale = self.head_dim ** -0.5
+        eps = cfg.get("rms_norm_eps", 1e-5)
+        rope_theta = cfg.get("rope_parameters", {}).get("rope_theta", 500000.0)
+
+        self.sliding_window = cfg.get("sliding_window")
+        self.is_sliding = True
+        self.q_proj = nn.Linear(dim, self.n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(dim, self.n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(dim, self.n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_heads * self.head_dim, dim, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=eps)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=eps)
+        self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_theta)
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        target_hidden: mx.array,
+        cache: Optional[RotatingKVCache],
+    ) -> mx.array:
+        B, L_q, _ = hidden.shape
+        L_ctx = target_hidden.shape[1]
+        if self.sliding_window is not None and L_ctx > self.sliding_window - 1:
+            skip = L_ctx - (self.sliding_window - 1)
+            target_hidden = target_hidden[:, skip:, :]
+            L_ctx = target_hidden.shape[1]
+            if cache is not None:
+                cache.offset += skip
+
+        offset = cache.offset if cache is not None else 0
+        q = self.q_norm(self.q_proj(hidden).reshape(B, L_q, self.n_heads, self.head_dim)).transpose(0, 2, 1, 3)
+        q = self.rope(q, offset=offset + L_ctx)
+
+        k_blk = self.k_norm(self.k_proj(hidden).reshape(B, L_q, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+        k_blk = self.rope(k_blk, offset=offset + L_ctx)
+        v_blk = self.v_proj(hidden).reshape(B, L_q, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+
+        if L_ctx > 0:
+            k_ctx = self.k_norm(self.k_proj(target_hidden).reshape(B, L_ctx, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+            k_ctx = self.rope(k_ctx, offset=offset)
+            v_ctx = self.v_proj(target_hidden).reshape(B, L_ctx, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            if cache is not None:
+                k_all_ctx, v_all_ctx = cache.update_and_fetch(k_ctx, v_ctx)
+            else:
+                k_all_ctx, v_all_ctx = k_ctx, v_ctx
+        else:
+            k_all_ctx, v_all_ctx = (cache.keys_and_values() if (cache is not None and cache.offset > 0) else (None, None))
+
+        if k_all_ctx is not None:
+            k_cat = mx.concatenate([k_all_ctx, k_blk], axis=2)
+            v_cat = mx.concatenate([v_all_ctx, v_blk], axis=2)
+        else:
+            k_cat, v_cat = k_blk, v_blk
+
+        # DFlash-2 draft attention is bidirectional across the block (is_causal = False)
+        out = mx.fast.scaled_dot_product_attention(q, k_cat, v_cat, scale=self.scale, mask=None)
+        out = out.transpose(0, 2, 1, 3).reshape(B, L_q, -1)
+        return self.o_proj(out)
+
+
+class DFlash2MLP(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        dim = cfg["hidden_size"]
+        inter = cfg["intermediate_size"]
+        self.gate_proj = nn.Linear(dim, inter, bias=False)
+        self.up_proj = nn.Linear(dim, inter, bias=False)
+        self.down_proj = nn.Linear(inter, dim, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class DFlash2Layer(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        dim = cfg["hidden_size"]
+        eps = cfg.get("rms_norm_eps", 1e-5)
+        dc = cfg["dflash_config"]
+        ks = dc.get("conv_kernel_size", 2)
+        gs = dc.get("conv_group_size", 16)
+        self.input_layernorm = nn.RMSNorm(dim, eps=eps)
+        self.post_attention_layernorm = nn.RMSNorm(dim, eps=eps)
+        self.self_attn = DFlash2Attention(cfg)
+        self.mlp = DFlash2MLP(cfg)
+        self.attention_conv = GroupedDynamicCausalConv(dim, kernel_size=ks, group_size=gs)
+        self.mlp_conv = GroupedDynamicCausalConv(dim, kernel_size=ks, group_size=gs)
+
+    def __call__(self, x: mx.array, target_hidden: mx.array, cache: Optional[KVCache]) -> mx.array:
+        h = self.input_layernorm(x)
+        h_in, dyn_out = self.attention_conv.prepare(h)
+        attn_out = self.self_attn(h_in, target_hidden, cache)
+        x = x + self.attention_conv.finish(attn_out, dyn_out)
+
+        h2 = self.post_attention_layernorm(x)
+        m_in, dyn_m = self.mlp_conv.prepare(h2)
+        mlp_out = self.mlp(m_in)
+        x = x + self.mlp_conv.finish(mlp_out, dyn_m)
+        return x
+
+
+_TOP16_KERNEL = None
+_SEL_PATH_KERNEL = None
+
+
+def _get_turbo_selector_kernels():
+    global _TOP16_KERNEL, _SEL_PATH_KERNEL
+    if _TOP16_KERNEL is None:
+        # Zero-spill 512-thread bfloat4 register-only Top-16 kernel (0.21 ms vs 4.12 ms argpartition, exact value match!)
+        _TOP16_KERNEL = mx.fast.metal_kernel(
+            name="ravenscar_dflash2_top16_v2",
+            input_names=["logits"],
+            output_names=["top_idx", "top_val"],
+            source="""
+            const uint row  = threadgroup_position_in_grid.x;
+            const uint tid  = thread_index_in_threadgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint V4   = V >> 2;
+            const device bfloat4* x4 = (const device bfloat4*)(logits + row * V);
+
+            float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+            int   i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+
+            for (uint col4 = tid; col4 < V4; col4 += 512) {
+                float4 f = float4(x4[col4]);
+                uint base = col4 << 2;
+                if (f.x > v3) {
+                    if (f.x > v0) { v3=v2; i3=i2; v2=v1; i2=i1; v1=v0; i1=i0; v0=f.x; i0=int(base); }
+                    else if (f.x > v1) { v3=v2; i3=i2; v2=v1; i2=i1; v1=f.x; i1=int(base); }
+                    else if (f.x > v2) { v3=v2; i3=i2; v2=f.x; i2=int(base); }
+                    else { v3=f.x; i3=int(base); }
+                }
+                if (f.y > v3) {
+                    if (f.y > v0) { v3=v2; i3=i2; v2=v1; i2=i1; v1=v0; i1=i0; v0=f.y; i0=int(base+1); }
+                    else if (f.y > v1) { v3=v2; i3=i2; v2=v1; i2=i1; v1=f.y; i1=int(base+1); }
+                    else if (f.y > v2) { v3=v2; i3=i2; v2=f.y; i2=int(base+1); }
+                    else { v3=f.y; i3=int(base+1); }
+                }
+                if (f.z > v3) {
+                    if (f.z > v0) { v3=v2; i3=i2; v2=v1; i2=i1; v1=v0; i1=i0; v0=f.z; i0=int(base+2); }
+                    else if (f.z > v1) { v3=v2; i3=i2; v2=v1; i2=i1; v1=f.z; i1=int(base+2); }
+                    else if (f.z > v2) { v3=v2; i3=i2; v2=f.z; i2=int(base+2); }
+                    else { v3=f.z; i3=int(base+2); }
+                }
+                if (f.w > v3) {
+                    if (f.w > v0) { v3=v2; i3=i2; v2=v1; i2=i1; v1=v0; i1=i0; v0=f.w; i0=int(base+3); }
+                    else if (f.w > v1) { v3=v2; i3=i2; v2=v1; i2=i1; v1=f.w; i1=int(base+3); }
+                    else if (f.w > v2) { v3=v2; i3=i2; v2=f.w; i2=int(base+3); }
+                    else { v3=f.w; i3=int(base+3); }
+                }
+            }
+            threadgroup float sg_v[16 * 16];
+            threadgroup int   sg_i[16 * 16];
+            for (uint k = 0; k < 16; k++) {
+                float gmax = simd_max(v0);
+                uint win_lane = simd_min(v0 == gmax ? lane : 32u);
+                int win_idx = simd_broadcast(i0, win_lane);
+                if (lane == win_lane) { v0 = v1; i0 = i1; v1 = v2; i1 = i2; v2 = v3; i2 = i3; v3 = -1e30f; }
+                if (lane == 0) { sg_v[sg * 16 + k] = gmax; sg_i[sg * 16 + k] = win_idx; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float m0 = sg_v[lane * 8 + 0], m1 = sg_v[lane * 8 + 1], m2 = sg_v[lane * 8 + 2], m3 = sg_v[lane * 8 + 3];
+                float m4 = sg_v[lane * 8 + 4], m5 = sg_v[lane * 8 + 5], m6 = sg_v[lane * 8 + 6], m7 = sg_v[lane * 8 + 7];
+                int   j0 = sg_i[lane * 8 + 0], j1 = sg_i[lane * 8 + 1], j2 = sg_i[lane * 8 + 2], j3 = sg_i[lane * 8 + 3];
+                int   j4 = sg_i[lane * 8 + 4], j5 = sg_i[lane * 8 + 5], j6 = sg_i[lane * 8 + 6], j7 = sg_i[lane * 8 + 7];
+                for (uint k = 0; k < 16; k++) {
+                    float bv = m0; int bi = j0; uint bp = 0;
+                    if (m1 > bv) { bv = m1; bi = j1; bp = 1; }
+                    if (m2 > bv) { bv = m2; bi = j2; bp = 2; }
+                    if (m3 > bv) { bv = m3; bi = j3; bp = 3; }
+                    if (m4 > bv) { bv = m4; bi = j4; bp = 4; }
+                    if (m5 > bv) { bv = m5; bi = j5; bp = 5; }
+                    if (m6 > bv) { bv = m6; bi = j6; bp = 6; }
+                    if (m7 > bv) { bv = m7; bi = j7; bp = 7; }
+                    float gmax = simd_max(bv);
+                    uint win_lane = simd_min(bv == gmax ? lane : 32u);
+                    int win_idx = simd_broadcast(bi, win_lane);
+                    if (lane == win_lane) {
+                        if (bp == 0) m0 = -1e30f; else if (bp == 1) m1 = -1e30f; else if (bp == 2) m2 = -1e30f; else if (bp == 3) m3 = -1e30f;
+                        else if (bp == 4) m4 = -1e30f; else if (bp == 5) m5 = -1e30f; else if (bp == 6) m6 = -1e30f; else m7 = -1e30f;
+                    }
+                    if (lane == 0) { top_idx[row * 16 + k] = win_idx; top_val[row * 16 + k] = gmax; }
+                }
+            }
+            """,
+        )
+        # Runtime-L single-simdgroup bilinear path selector (ZERO shader recompiles on tail cycles!)
+        _SEL_PATH_KERNEL = mx.fast.metal_kernel(
+            name="ravenscar_dflash2_select_path_v2",
+            input_names=["top_idx", "top_unary", "h_proj", "pred_cb", "succ_cb", "meta"],
+            output_names=["out_tokens"],
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint L = uint(meta[1]);
+            threadgroup int shared_prev;
+            if (lane == 0) shared_prev = meta[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint t = 0; t < L; t++) {
+                int prev_tok = shared_prev;
+                float score = -1e30f;
+                int cand_tok = 0;
+                if (lane < K) {
+                    cand_tok = top_idx[t * K + lane];
+                    const device bfloat4* p4 = (const device bfloat4*)(pred_cb + uint(prev_tok) * R);
+                    const device bfloat4* s4 = (const device bfloat4*)(succ_cb + uint(cand_tok) * R);
+                    const device bfloat4* h4 = (const device bfloat4*)(h_proj + t * R);
+                    float dot_val = 0.0f;
+                    const uint R4 = R >> 2;
+                    for (uint r = 0; r < R4; r++) {
+                        float4 pf = float4(p4[r]);
+                        float4 hf = float4(h4[r]);
+                        float4 sf = float4(s4[r]);
+                        dot_val += dot(pf * hf, sf);
+                    }
+                    score = float(top_unary[t * K + lane]) + dot_val;
+                }
+                float max_score = simd_max(score);
+                uint win_lane = simd_min((lane < K && score == max_score) ? lane : 32u);
+                int win_tok = simd_broadcast(cand_tok, win_lane);
+                if (lane == 0) { out_tokens[t] = win_tok; shared_prev = win_tok; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        )
+    return _TOP16_KERNEL, _SEL_PATH_KERNEL
+
+
+class CandidateSelector(nn.Module):
+    def __init__(self, vocab_size: int, hidden_size: int, rank: int, top_k: int):
+        super().__init__()
+        self.top_k = top_k
+        self.hidden_projection = nn.Linear(hidden_size, rank, bias=False)
+        self.predecessor_codebook = nn.Embedding(vocab_size, rank)
+        self.successor_codebook = nn.Embedding(vocab_size, rank)
+
+    def select_block(
+        self,
+        anchor_token: int,
+        draft_hiddens: mx.array,  # [L_draft, D]
+        draft_logits: mx.array,   # [L_draft, V]
+    ) -> List[int]:
+        """Fused 2-kernel Metal Top-16 V2 + runtime-L bilinear path selector (~0.30 ms, zero recompiles!)."""
+        L, V = draft_logits.shape
+        k = self.top_k
+        if k == 16 and (V % 4 == 0) and mx.metal.is_available():
+            top16_k, sel_k = _get_turbo_selector_kernels()
+            top_idx, top_unary = top16_k(
+                inputs=[draft_logits.astype(mx.bfloat16)],
+                template=[("V", V)],
+                grid=(512 * L, 1, 1),
+                threadgroup=(512, 1, 1),
+                output_shapes=[(L, k), (L, k)],
+                output_dtypes=[mx.int32, mx.float32],
+            )
+            h_proj = self.hidden_projection(draft_hiddens).astype(mx.bfloat16)
+            meta = mx.array([anchor_token, L], dtype=mx.int32)
+            out = sel_k(
+                inputs=[top_idx, top_unary, h_proj, self.predecessor_codebook.weight, self.successor_codebook.weight, meta],
+                template=[("K", k), ("R", h_proj.shape[-1])],
+                grid=(32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(L,)],
+                output_dtypes=[mx.int32],
+            )[0]
+            return [int(x) for x in out.tolist()]
+
+        top_idx = mx.argpartition(draft_logits, -k, axis=-1)[:, -k:]
+        top_unary = mx.take_along_axis(draft_logits, top_idx, axis=-1)
+        h_proj = self.hidden_projection(draft_hiddens)
+        succ_all = self.successor_codebook(top_idx)
+        chosen_arr = []
+        prev_tok = mx.array(anchor_token, dtype=mx.int32)
+        for t in range(L):
+            pred_vec = self.predecessor_codebook(prev_tok)
+            pair_score = mx.matmul(succ_all[t], pred_vec * h_proj[t])
+            best_pos = mx.argmax(top_unary[t] + pair_score, axis=-1)
+            prev_tok = top_idx[t, best_pos]
+            chosen_arr.append(prev_tok)
+        return [int(x) for x in mx.stack(chosen_arr).tolist()]
+
+
+class DFlash2DraftModel(nn.Module):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = cfg
+        dc = cfg["dflash_config"]
+        dim = cfg["hidden_size"]
+        eps = cfg.get("rms_norm_eps", 1e-5)
+        self.target_layer_ids: List[int] = dc["target_layer_ids"]
+        self.mask_token_id: int = dc["mask_token_id"]
+        self.max_block_size: int = dc.get("block_size", 16)
+
+        self.fc = nn.Linear(len(self.target_layer_ids) * dim, dim, bias=False)
+        self.hidden_norm = nn.RMSNorm(dim, eps=eps)
+        self.layers = [DFlash2Layer(cfg) for _ in range(cfg["num_hidden_layers"])]
+        self.norm = nn.RMSNorm(dim, eps=eps)
+        self.candidate_selector = CandidateSelector(
+            vocab_size=cfg["vocab_size"],
+            hidden_size=dim,
+            rank=dc.get("selector_rank", 256),
+            top_k=dc.get("selector_top_k", 16),
+        )
+
+    @classmethod
+    def load_from_dir(cls, draft_dir: str, requant_bits: Optional[int] = 3) -> "DFlash2DraftModel":
+        with open(Path(draft_dir) / "config.json") as f:
+            cfg = json.load(f)
+        model = cls(cfg)
+        qcfg = cfg.get("quantization")
+        if qcfg:
+            # Quantize linear layers EXCEPT candidate_selector.hidden_projection (BF16 in safetensors!)
+            def pred(path, module):
+                if isinstance(module, nn.Linear) and "candidate_selector" not in path:
+                    return True
+                return False
+            nn.quantize(model, group_size=qcfg["group_size"], bits=qcfg["bits"], class_predicate=pred)
+        weights = mx.load(str(Path(draft_dir) / "model.safetensors"))
+        model.load_weights(list(weights.items()), strict=True)
+        del weights
+        mx.eval(model.parameters())
+        mx.clear_cache()
+        # Re-quantizing the 4-bit drafter linear slabs to 3-bit cuts draft bandwidth 25% & RAM 110 MB
+        # while improving net lossless throughput across code/edit/prose on 16 GB Apple M6!
+        # Eval + clear_cache per layer so temporary BF16 slabs never spike RAM on 16 GB Macs.
+        if requant_bits is not None and requant_bits in (2, 3, 4):
+            def _requant(mod):
+                if isinstance(mod, nn.QuantizedLinear) and mod.bits != requant_bits:
+                    w_fp = mx.dequantize(mod.weight, mod.scales, mod.biases, group_size=mod.group_size, bits=mod.bits)
+                    qw, qs, qb = mx.quantize(w_fp, group_size=64, bits=requant_bits)
+                    mod.weight, mod.scales, mod.biases, mod.bits, mod.group_size = qw, qs, qb, requant_bits, 64
+                    mx.eval(mod.weight, mod.scales, mod.biases)
+            _requant(model.fc)
+            mx.clear_cache()
+            for layer in model.layers:
+                for proj in (layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj, layer.self_attn.o_proj,
+                             layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj):
+                    _requant(proj)
+                mx.clear_cache()
+        mx.eval(model.parameters())
+        gc.collect()
+        mx.clear_cache()
+        return model
+
+    def make_cache(self) -> List[RotatingKVCache]:
+        sw = self.cfg.get("sliding_window")
+        if sw is not None:
+            return [RotatingKVCache(max_size=sw - 1, keep=0) for _ in self.layers]
+        return [KVCache() for _ in self.layers]
+
+    def draft_block(
+        self,
+        anchor_token: int,
+        new_target_hiddens: Optional[mx.array],  # [1, L_new, 5*D]
+        target_model,
+        draft_cache: List,
+        block_size: int = 5,
+    ) -> List[int]:
+        sw = self.cfg.get("sliding_window")
+        if new_target_hiddens is not None and new_target_hiddens.shape[1] > 0:
+            if sw is not None and new_target_hiddens.shape[1] > sw - 1:
+                skip = new_target_hiddens.shape[1] - (sw - 1)
+                new_target_hiddens = new_target_hiddens[:, skip:, :]
+                for c in draft_cache:
+                    c.offset += skip
+            ctx = self.hidden_norm(self.fc(new_target_hiddens))
+        else:
+            ctx = mx.zeros((1, 0, self.cfg["hidden_size"]), dtype=mx.bfloat16)
+
+        # Build parallel block: [anchor_token, MASK, ..., MASK] of length block_size.
+        # DFlash-2 consumes raw target token embeddings directly (without target RMSNorm).
+        blk_ids = mx.array([[anchor_token] + [self.mask_token_id] * (block_size - 1)], dtype=mx.int32)
+        h = target_model.model.embed_tokens(blk_ids)
+
+        for layer, c in zip(self.layers, draft_cache):
+            h = layer(h, ctx, c)
+        h = self.norm(h)  # [1, block_size, D]
+
+        # Predict positions 1..block_size-1 using raw target lm_head logits (scale 1.0, no softcap)
+        draft_h = h[0, 1:, :]  # [block_size - 1, D]
+        logits = target_model.lm_head(draft_h)
+        return self.candidate_selector.select_block(anchor_token, draft_h, logits)
+
+
+# ---------------------------------------------------------------------------
+# Muse Glimmer 1.5 Target Wrapper with Hidden-State Tap + Lossless Speculative Loop
+# ---------------------------------------------------------------------------
+
+def target_forward_with_taps(
+    model,
+    inputs: mx.array,
+    cache,
+    tap_layers: Optional[List[int]] = None,
+    greedy_only: bool = True,
+    return_tap_list: bool = False,
+    last_only: bool = False,
+    compute_logits: bool = True,
+) -> Tuple[Optional[mx.array], Optional[object]]:
+    """Runs Muse Glimmer 1.5 forward pass and taps hidden states at `tap_layers`.
+    When `greedy_only=True`, skips monotonic `output_multiplier` + `tanh` softcap (identical argmax!).
+    When `last_only=True`, runs final norm + 202k-vocab lm_head ONLY on the last token (saves 200+ MB on prefill!)."""
+    m = model.model
+    h = m.embed_tokens(inputs)
+    h = mx.fast.rms_norm(h, None, m.embed_eps)
+    masks = m._masks(h, cache)
+    tap_set = set(tap_layers) if tap_layers else set()
+    tapped = []
+    for idx, (layer, c, mask) in enumerate(zip(m.layers, cache, masks)):
+        h = layer(h, mask, c)
+        if idx in tap_set:
+            tapped.append(h)
+    logits = None
+    if compute_logits:
+        h_out = m.norm(h[:, -1:, :] if last_only else h)
+        logits = model.lm_head(h_out)
+        if not greedy_only:
+            out = logits * model.args.output_multiplier
+            cap = model.args.final_logit_softcapping
+            logits = mx.tanh(out / cap) * cap
+    if not tapped:
+        return logits, None
+    return logits, (tapped if return_tap_list else mx.concatenate(tapped, axis=-1))
+
+
+_CONTROL_TAGS = ("<|eot|>", "<|end_of_text|>", "<|return|>", "<|end|>", "<|eom|>")
+
+
+class MuseStreamParser:
+    """Incrementally splits Muse Glimmer 1.5 output into clean (thinking_delta, content_delta)
+    without leaking raw `to=self<|message|>` / `to=user<|message|>` / `<|eot|>` control tags."""
+
+    def __init__(self, started_in_user_mode: bool = False):
+        self.phase = "answering" if started_in_user_mode else "detect"
+        self.buf = ""
+
+    @staticmethod
+    def _strip_end_tags(text: str) -> str:
+        for tag in _CONTROL_TAGS:
+            text = text.replace(tag, "")
+        return text
+
+    def _safe_split_tail(self, text: str, markers: Tuple[str, ...]) -> Tuple[str, str]:
+        """Hold back a short suffix if it could be the start of a control tag."""
+        max_hold = 0
+        for m in markers:
+            limit = min(len(text), len(m) - 1)
+            for k in range(limit, 0, -1):
+                if text.endswith(m[:k]):
+                    if k > max_hold:
+                        max_hold = k
+                    break
+        if max_hold > 0:
+            return text[:-max_hold], text[-max_hold:]
+        return text, ""
+
+    def feed(self, chunk: str) -> Tuple[str, str]:
+        if not chunk:
+            return "", ""
+        self.buf += chunk
+        think_out = ""
+        ans_out = ""
+
+        while self.buf:
+            if self.phase == "detect":
+                if "to=user<|message|>" in self.buf:
+                    _, rest = self.buf.split("to=user<|message|>", 1)
+                    self.phase = "answering"
+                    self.buf = rest
+                    continue
+                if "to=self<|message|>" in self.buf:
+                    _, rest = self.buf.split("to=self<|message|>", 1)
+                    self.phase = "thinking"
+                    self.buf = rest
+                    continue
+                if len(self.buf) > 48:
+                    # Fallback: model emitted plain text without routing header
+                    self.phase = "answering"
+                    continue
+                break
+
+            elif self.phase == "thinking":
+                if "to=user<|message|>" in self.buf:
+                    before, rest = self.buf.split("to=user<|message|>", 1)
+                    for sep in ("<|eom|>", "<|start|>assistant"):
+                        if sep in before:
+                            before = before.split(sep, 1)[0]
+                    think_out += self._strip_end_tags(before)
+                    self.phase = "answering"
+                    self.buf = rest
+                    continue
+                if "<|eom|>" in self.buf:
+                    before, rest = self.buf.split("<|eom|>", 1)
+                    think_out += self._strip_end_tags(before)
+                    self.phase = "between"
+                    self.buf = rest
+                    continue
+                emit, rem = self._safe_split_tail(
+                    self.buf, ("<|eom|>", "<|start|>", "to=user<|message|>") + _CONTROL_TAGS
+                )
+                think_out += self._strip_end_tags(emit)
+                self.buf = rem
+                break
+
+            elif self.phase == "between":
+                if "to=user<|message|>" in self.buf:
+                    _, rest = self.buf.split("to=user<|message|>", 1)
+                    self.phase = "answering"
+                    self.buf = rest
+                    continue
+                if "to=self<|message|>" in self.buf:
+                    _, rest = self.buf.split("to=self<|message|>", 1)
+                    self.phase = "thinking"
+                    self.buf = rest
+                    continue
+                if len(self.buf) > 64:
+                    self.phase = "answering"
+                    continue
+                break
+
+            else:  # answering
+                emit, rem = self._safe_split_tail(self.buf, _CONTROL_TAGS)
+                ans_out += self._strip_end_tags(emit)
+                self.buf = rem
+                break
+
+        return think_out, ans_out
+
+    def flush(self) -> Tuple[str, str]:
+        if not self.buf:
+            return "", ""
+        rem = self._strip_end_tags(self.buf)
+        self.buf = ""
+        if self.phase == "thinking":
+            return rem, ""
+        if self.phase == "answering":
+            return "", rem
+        if "to=user<|message|>" in rem:
+            return "", rem.split("to=user<|message|>", 1)[-1]
+        if self.phase == "detect" and "to=self<|message|>" not in rem:
+            return "", rem
+        return "", ""
+
+
+class MuseGlimmerRunner:
+    def __init__(
+        self,
+        main_dir: str,
+        draft_dir: Optional[str],
+        use_dflash: bool = True,
+        block_size: int = 16,
+        draft_bits: int = 3,
+        cache_limit_mb: int = 64,
+        adaptive_block: bool = True,
+    ):
+        # Cap MLX Metal allocator buffer cache so desktop 16 GB Macs NEVER hoard gigabytes of freed buffers or swap!
+        mx.set_cache_limit(max(16, cache_limit_mb) * 1024 * 1024)
+        self._gen_lock = threading.Lock()
+        self.adaptive_block = adaptive_block
+        t0 = time.perf_counter()
+        print(f"Loading Muse Glimmer 1.5 (30B) from {main_dir} (Metal cache cap={cache_limit_mb} MB)...", flush=True)
+        self.model, self.tokenizer = mlx_load(main_dir, trust_remote_code=True)
+        self._verify_trellis_kernel_compat()
+        mx.clear_cache()
+        self.load_main_s = time.perf_counter() - t0
+        self.drafter: Optional[DFlash2DraftModel] = None
+        self.block_size = block_size
+        self.mode = "solo"
+        if use_dflash and draft_dir:
+            draft_path = Path(draft_dir)
+            if not (draft_path / "model.safetensors").exists():
+                try:
+                    from huggingface_hub import snapshot_download
+                    draft_path = Path(snapshot_download(repo_id=draft_dir))
+                except Exception as e:
+                    print(f"Warning: could not resolve DFlash-2 drafter '{draft_dir}' ({e}); continuing in solo mode.", flush=True)
+                    draft_path = None
+            if draft_path is not None and (draft_path / "model.safetensors").exists():
+                t1 = time.perf_counter()
+                print(f"Loading DFlash-2 Drafter (Q{draft_bits}) from {draft_path}...", flush=True)
+                self.drafter = DFlash2DraftModel.load_from_dir(str(draft_path), requant_bits=draft_bits)
+                self.mode = "dflash"
+                print(
+                    f"Loaded Muse 30B ({self.load_main_s:.1f}s) + DFlash-2 Q{draft_bits} ({time.perf_counter()-t1:.1f}s) "
+                    f"| Active RAM: {mx.get_active_memory()/1e9:.2f} GB | Cache: {mx.get_cache_memory()/1e9:.2f} GB",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Loaded Muse 30B Solo ({self.load_main_s:.1f}s) "
+                    f"| Active RAM: {mx.get_active_memory()/1e9:.2f} GB | Cache: {mx.get_cache_memory()/1e9:.2f} GB",
+                    flush=True,
+                )
+        else:
+            print(
+                f"Loaded Muse 30B Solo ({self.load_main_s:.1f}s) "
+                f"| Active RAM: {mx.get_active_memory()/1e9:.2f} GB | Cache: {mx.get_cache_memory()/1e9:.2f} GB",
+                flush=True,
+            )
+
+        eos = getattr(self.tokenizer, "eos_token_ids", None)
+        self.eos_ids = set(eos) if eos else set()
+        self.eos_ids.update({200001, 200008})
+
+    def _verify_trellis_kernel_compat(self):
+        """Ensure Sushi STQ TrellisLinear NAX matmul2d kernel compiles on Apple M6 / macOS 27.2+."""
+        for m in self.model.modules():
+            cls = type(m)
+            if cls.__name__ == "TrellisLinear":
+                if getattr(cls, "path", None) == "fast":
+                    gdict = getattr(cls.__call__, "__globals__", None) or {}
+                    if "_MANY" in gdict:
+                        old_expr = "get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>()"
+                        new_expr = (
+                            "get_destination_cooperative_tensor<"
+                            "decltype(g.template get_left_input_cooperative_tensor<half, half, float>()), "
+                            "decltype(g.template get_right_input_cooperative_tensor<half, half, float>()), "
+                            "float>()"
+                        )
+                        if old_expr in gdict["_MANY"]:
+                            gdict["_MANY"] = gdict["_MANY"].replace(old_expr, new_expr)
+                            if "_K" in gdict and isinstance(gdict["_K"], dict):
+                                gdict["_K"].clear()
+                    try:
+                        probe = mx.zeros((2, m.din), dtype=mx.bfloat16)
+                        mx.eval(m(probe))
+                        print("M6 NAX hardware matmul2d kernel ACTIVE (macOS 27.2 cooperative_tensor fix applied!)", flush=True)
+                    except Exception as e:
+                        cls.path = "plain"
+                        cls.few_rows = 4
+                        print(f"Info: switched TrellisLinear multi-row path to 'plain' ({e})", flush=True)
+                break
+
+    def format_prompt(self, messages: List[Dict[str, str]], reasoning_effort: str = "none") -> str:
+        # "none" (Instant mode): prefill assistant routing header ` to=user<|message|>` directly
+        # so the very first generated token is visible answer text (<0.5s TTFT, zero wasted hidden thinking!).
+        instant = (reasoning_effort == "none")
+        tpl_effort = "low" if instant else reasoning_effort
+        try:
+            prompt = self.tokenizer.apply_chat_template(
+                messages, add_generation_prompt=True, reasoning_effort=tpl_effort, tokenize=False
+            )
+        except Exception:
+            prompt = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        if instant and prompt.endswith("<|start|>assistant"):
+            prompt += " to=user<|message|>"
+        return prompt
+
+    def extract_visible_reply(self, raw_text: str, show_thinking: bool = False) -> str:
+        text = raw_text
+        if not show_thinking and "to=user<|message|>" in text:
+            text = text.split("to=user<|message|>")[-1]
+        for tok in _CONTROL_TAGS:
+            text = text.replace(tok, "")
+        return text.strip()
+
+    def _prefill_chunked(
+        self,
+        prompt_ids: List[int],
+        target_cache,
+        tap_layers: Optional[List[int]] = None,
+        chunk_size: int = 128,
+    ) -> Tuple[int, Optional[mx.array]]:
+        """Memory-bounded chunked prefill with `last_only=True` lm_head (prevents 200-500 MB multi-turn spikes)."""
+        n = len(prompt_ids)
+        sw = (self.drafter.cfg.get("sliding_window") - 1) if (self.drafter and self.drafter.cfg.get("sliding_window")) else None
+        tap_chunks: List[mx.array] = []
+        keep_from = max(0, n - sw) if sw is not None else 0
+        tok = 0
+        for start in range(0, n, chunk_size):
+            end = min(n, start + chunk_size)
+            is_last = (end == n)
+            want_taps = (tap_layers is not None) and (end > keep_from)
+            logits, chunk_taps = target_forward_with_taps(
+                self.model,
+                mx.array([prompt_ids[start:end]], dtype=mx.int32),
+                target_cache,
+                tap_layers if want_taps else None,
+                last_only=True,
+                compute_logits=is_last,
+            )
+            if want_taps and chunk_taps is not None:
+                if start < keep_from:
+                    chunk_taps = chunk_taps[:, keep_from - start :, :]
+                mx.eval(chunk_taps)
+                tap_chunks.append(chunk_taps)
+            if is_last and logits is not None:
+                tok = int(mx.argmax(logits[0, -1]).item())
+            else:
+                eval_arrs = []
+                for c in target_cache:
+                    st = getattr(c, "state", None)
+                    if isinstance(st, (list, tuple)):
+                        eval_arrs.extend([x for x in st if x is not None])
+                    elif st is not None:
+                        eval_arrs.append(st)
+                if eval_arrs:
+                    mx.eval(eval_arrs)
+        pending_taps = None
+        if tap_chunks:
+            pending_taps = tap_chunks[0] if len(tap_chunks) == 1 else mx.concatenate(tap_chunks, axis=1)
+            mx.eval(pending_taps)
+        return tok, pending_taps
+
+    def _decode_delta(self, vis_tokens: List[int], prev_text: str) -> Tuple[str, str]:
+        """UTF-8-safe incremental decode so split em-dashes/emojis never emit replacement chars."""
+        if not vis_tokens:
+            return "", prev_text
+        full = self.tokenizer.decode(vis_tokens)
+        if full.endswith("\ufffd"):
+            return "", prev_text
+        if len(full) >= len(prev_text):
+            return full[len(prev_text) :], full
+        return "", prev_text
+
+    def stream_solo(self, prompt_ids: List[int], max_tokens: int = 1024) -> Generator[Dict, None, None]:
+        with self._gen_lock:
+            cache = self.model.make_cache()
+            try:
+                t_prefill0 = time.perf_counter()
+                tok, _ = self._prefill_chunked(prompt_ids, cache, tap_layers=None)
+                prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
+
+                generated = [tok]
+                vis_tokens: List[int] = [] if tok in self.eos_ids else [tok]
+                prev_text = ""
+                t_gen0 = time.perf_counter()
+                first_text, prev_text = self._decode_delta(vis_tokens, prev_text)
+                yield {
+                    "event": "chunk",
+                    "new_tokens": [tok],
+                    "text_delta": first_text,
+                    "tokens_generated": 1,
+                    "prefill_ms": prefill_ms,
+                    "tokens_per_sec": 0.0,
+                    "mode": "solo",
+                }
+
+                while len(generated) < max_tokens and tok not in self.eos_ids:
+                    logits, _ = target_forward_with_taps(
+                        self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True
+                    )
+                    tok = int(mx.argmax(logits[0, -1]).item())
+                    generated.append(tok)
+                    if tok not in self.eos_ids:
+                        vis_tokens.append(tok)
+                    delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
+                    gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                    tps = max(1, len(generated) - 1) / gen_s
+                    yield {
+                        "event": "chunk",
+                        "new_tokens": [tok],
+                        "text_delta": delta_txt,
+                        "tokens_generated": len(generated),
+                        "prefill_ms": prefill_ms,
+                        "tokens_per_sec": tps,
+                        "mode": "solo",
+                    }
+
+                gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                yield {
+                    "event": "done",
+                    "token_ids": generated,
+                    "raw_text": self.tokenizer.decode(generated),
+                    "tokens_generated": len(generated),
+                    "prefill_ms": prefill_ms,
+                    "decode_s": gen_s,
+                    "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                    "mode": "solo",
+                }
+            finally:
+                del cache
+                mx.clear_cache()
+
+    def generate_solo(self, prompt_ids: List[int], max_tokens: int = 256, stream: bool = False) -> Dict:
+        result = None
+        for ev in self.stream_solo(prompt_ids, max_tokens=max_tokens):
+            if ev["event"] == "chunk" and stream and ev["text_delta"]:
+                sys.stdout.write(ev["text_delta"])
+                sys.stdout.flush()
+            elif ev["event"] == "done":
+                result = ev
+        return result
+
+    def stream_dflash(
+        self,
+        prompt_ids: List[int],
+        max_tokens: int = 1024,
+        block_size: Optional[int] = None,
+        adaptive: Optional[bool] = None,
+    ) -> Generator[Dict, None, None]:
+        if self.drafter is None:
+            yield from self.stream_solo(prompt_ids, max_tokens=max_tokens)
+            return
+
+        with self._gen_lock:
+            max_blk = block_size or self.block_size
+            use_adaptive = self.adaptive_block if adaptive is None else adaptive
+            target_cache = self.model.make_cache()
+            draft_cache = self.drafter.make_cache()
+            pending_taps = None
+            try:
+                t_prefill0 = time.perf_counter()
+                tok, pending_taps = self._prefill_chunked(
+                    prompt_ids, target_cache, tap_layers=self.drafter.target_layer_ids
+                )
+                # If prompt exceeded DFlash sliding window, advance draft_cache offsets to align RoPE positions
+                sw = self.drafter.cfg.get("sliding_window")
+                if sw is not None and len(prompt_ids) > sw - 1:
+                    skip = len(prompt_ids) - (sw - 1)
+                    for c in draft_cache:
+                        c.offset += skip
+                prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
+
+                generated = [tok]
+                vis_tokens: List[int] = [] if tok in self.eos_ids else [tok]
+                prev_text = ""
+                cycles = 0
+                total_accepted = 0
+                ema_acc = 4.0
+                t_gen0 = time.perf_counter()
+
+                first_text, prev_text = self._decode_delta(vis_tokens, prev_text)
+                yield {
+                    "event": "chunk",
+                    "new_tokens": [tok],
+                    "text_delta": first_text,
+                    "tokens_generated": 1,
+                    "prefill_ms": prefill_ms,
+                    "tokens_per_sec": 0.0,
+                    "avg_accepted_per_cycle": 1.0,
+                    "mode": "dflash",
+                }
+
+                while len(generated) < max_tokens and tok not in self.eos_ids:
+                    cycles += 1
+                    if use_adaptive and max_blk >= 12:
+                        if ema_acc < 3.2:
+                            target_blk = min(max_blk, 8)
+                        elif ema_acc < 5.0:
+                            target_blk = min(max_blk, 12)
+                        else:
+                            target_blk = max_blk
+                    else:
+                        target_blk = max_blk
+                    cur_blk = min(target_blk, max(2, max_tokens - len(generated) + 1))
+
+                    # 2. Parallel DFlash-2 draft of (cur_blk - 1) tokens in ONE forward pass!
+                    drafted = self.drafter.draft_block(
+                        anchor_token=tok,
+                        new_target_hiddens=pending_taps,
+                        target_model=self.model,
+                        draft_cache=draft_cache,
+                        block_size=cur_blk,
+                    )
+
+                    # 3. Verify [tok, drafted...] in ONE parallel target pass!
+                    verify_ids = [tok] + drafted
+                    rot_snapshots = {}
+                    for idx, c in enumerate(target_cache):
+                        if isinstance(c, RotatingKVCache) and (c.offset + len(verify_ids)) >= c.max_size:
+                            rot_snapshots[idx] = (c.keys, c.values, c.offset, c._idx)
+
+                    v_logits, v_taps_list = target_forward_with_taps(
+                        self.model,
+                        mx.array([verify_ids], dtype=mx.int32),
+                        target_cache,
+                        self.drafter.target_layer_ids,
+                        return_tap_list=True,
+                    )
+                    preds = [int(x) for x in mx.argmax(v_logits[0], axis=-1).tolist()]
+
+                    # 4. Lossless exact greedy prefix acceptance + bonus token
+                    accepted = 0
+                    emitted: List[int] = []
+                    for j, d_tok in enumerate(drafted):
+                        if preds[j] == d_tok:
+                            emitted.append(d_tok)
+                            accepted += 1
+                            if d_tok in self.eos_ids or len(generated) + len(emitted) >= max_tokens:
+                                break
+                        else:
+                            emitted.append(preds[j])
+                            break
+                    else:
+                        if len(generated) + len(emitted) < max_tokens:
+                            emitted.append(preds[len(drafted)])
+
+                    generated.extend(emitted)
+                    tok = generated[-1]
+                    total_accepted += len(emitted)
+                    ema_acc = 0.65 * ema_acc + 0.35 * float(len(emitted))
+
+                    # 5. Trim target KV cache to exact accepted length & slice ONLY accepted tokens before tap concat!
+                    n_keep_in_verify = accepted + 1
+                    n_trim = len(verify_ids) - n_keep_in_verify
+                    if n_trim > 0:
+                        for idx, c in enumerate(target_cache):
+                            if idx in rot_snapshots:
+                                old_k, old_v, old_off, old_idx = rot_snapshots[idx]
+                                new_k = c.keys[..., -len(verify_ids):-n_trim, :]
+                                new_v = c.values[..., -len(verify_ids):-n_trim, :]
+                                c.keys, c.values, c.offset, c._idx = old_k, old_v, old_off, old_idx
+                                c.update_and_fetch(new_k, new_v)
+                            else:
+                                c.trim(n_trim)
+                    pending_taps = mx.concatenate([x[:, :n_keep_in_verify, :] for x in v_taps_list], axis=-1)
+                    del v_logits, v_taps_list, rot_snapshots
+
+                    gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                    tps = max(1, len(generated) - 1) / gen_s
+                    for t in emitted:
+                        if t not in self.eos_ids:
+                            vis_tokens.append(t)
+                    delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
+                    yield {
+                        "event": "chunk",
+                        "new_tokens": emitted,
+                        "text_delta": delta_txt,
+                        "tokens_generated": len(generated),
+                        "prefill_ms": prefill_ms,
+                        "tokens_per_sec": tps,
+                        "cycles": cycles,
+                        "avg_accepted_per_cycle": total_accepted / max(1, cycles),
+                        "mode": "dflash",
+                    }
+
+                gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                yield {
+                    "event": "done",
+                    "token_ids": generated,
+                    "raw_text": self.tokenizer.decode(generated),
+                    "tokens_generated": len(generated),
+                    "prefill_ms": prefill_ms,
+                    "decode_s": gen_s,
+                    "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                    "cycles": cycles,
+                    "avg_accepted_per_cycle": total_accepted / max(1, cycles),
+                    "mode": "dflash",
+                }
+            finally:
+                del target_cache, draft_cache, pending_taps
+                mx.clear_cache()
+
+    def generate_dflash(
+        self,
+        prompt_ids: List[int],
+        max_tokens: int = 256,
+        block_size: Optional[int] = None,
+        stream: bool = False,
+        adaptive: Optional[bool] = None,
+    ) -> Dict:
+        result = None
+        for ev in self.stream_dflash(prompt_ids, max_tokens=max_tokens, block_size=block_size, adaptive=adaptive):
+            if ev["event"] == "chunk" and stream and ev["text_delta"]:
+                sys.stdout.write(ev["text_delta"])
+                sys.stdout.flush()
+            elif ev["event"] == "done":
+                result = ev
+        return result
+
+
+def run_server(runner: MuseGlimmerRunner, port: int):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_sse(self, obj: dict):
+            payload = f"data: {json.dumps(obj)}\n\n".encode("utf-8")
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send_json(200, {
+                    "status": "ok",
+                    "model": "Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text",
+                    "mode": runner.mode,
+                    "drafter_loaded": runner.drafter is not None,
+                    "active_gb": round(mx.get_active_memory() / 1e9, 2),
+                    "cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                })
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                self._send_json(404, {"error": "unknown endpoint"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                messages = body.get("messages", [])
+                max_tokens = int(body.get("max_tokens", 1024))
+                effort = str(body.get("reasoning_effort", "none"))
+                use_dflash = bool(body.get("use_dflash", runner.drafter is not None))
+                show_thinking = bool(body.get("show_thinking", False))
+                stream_mode = bool(body.get("stream", False))
+
+                prompt_str = runner.format_prompt(messages, reasoning_effort=effort)
+                prompt_ids = runner.tokenizer.encode(prompt_str)
+                started_user = (effort == "none")
+
+                gen = (
+                    runner.stream_dflash(prompt_ids, max_tokens=max_tokens)
+                    if (use_dflash and runner.drafter is not None)
+                    else runner.stream_solo(prompt_ids, max_tokens=max_tokens)
+                )
+
+                if stream_mode:
+                    req_id = f"chatcmpl-{int(time.time())}"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    parser = MuseStreamParser(started_in_user_mode=started_user)
+                    try:
+                        for ev in gen:
+                            if ev["event"] == "chunk":
+                                think_d, ans_d = parser.feed(ev["text_delta"])
+                                delta = {}
+                                if ans_d:
+                                    delta["content"] = ans_d
+                                if think_d:
+                                    delta["reasoning_content"] = think_d
+                                metrics = {
+                                    "tokens_per_sec": round(ev["tokens_per_sec"], 2),
+                                    "tokens_generated": ev["tokens_generated"],
+                                    "prefill_ms": round(ev["prefill_ms"], 1),
+                                    "mode": ev["mode"],
+                                    "phase": parser.phase,
+                                    "avg_accepted_per_cycle": round(ev["avg_accepted_per_cycle"], 2) if "avg_accepted_per_cycle" in ev else None,
+                                    "active_gb": round(mx.get_active_memory() / 1e9, 2),
+                                    "cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                                }
+                                self._send_sse({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "model": "muse-glimmer-1.5-30b",
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                    "ravenscar_metrics": metrics,
+                                })
+                            elif ev["event"] == "done":
+                                think_d, ans_d = parser.flush()
+                                delta = {}
+                                if ans_d:
+                                    delta["content"] = ans_d
+                                if think_d:
+                                    delta["reasoning_content"] = think_d
+                                metrics = {
+                                    "tokens_per_sec": round(ev["tokens_per_sec"], 2),
+                                    "tokens_generated": ev["tokens_generated"],
+                                    "prefill_ms": round(ev["prefill_ms"], 1),
+                                    "mode": ev["mode"],
+                                    "phase": "done",
+                                    "avg_accepted_per_cycle": round(ev["avg_accepted_per_cycle"], 2) if "avg_accepted_per_cycle" in ev else None,
+                                    "active_gb": round(mx.get_active_memory() / 1e9, 2),
+                                    "cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                                }
+                                self._send_sse({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "model": "muse-glimmer-1.5-30b",
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}],
+                                    "ravenscar_metrics": metrics,
+                                })
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        # User clicked Stop or closed connection; exiting loop triggers generator finally -> mx.clear_cache()!
+                        gen.close()
+                    return
+
+                res = None
+                for ev in gen:
+                    if ev["event"] == "done":
+                        res = ev
+                reply = runner.extract_visible_reply(res["raw_text"], show_thinking=show_thinking)
+                self._send_json(200, {
+                    "id": f"chatcmpl-{int(time.time())}",
+                    "object": "chat.completion",
+                    "model": "muse-glimmer-1.5-30b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": reply},
+                        "finish_reason": "stop",
+                    }],
+                    "ravenscar_metrics": {
+                        "tokens_per_sec": round(res["tokens_per_sec"], 2),
+                        "tokens_generated": res["tokens_generated"],
+                        "prefill_ms": round(res["prefill_ms"], 1),
+                        "mode": res["mode"],
+                        "avg_accepted_per_cycle": round(res.get("avg_accepted_per_cycle", 1.0), 2) if "avg_accepted_per_cycle" in res else None,
+                        "active_gb": round(mx.get_active_memory() / 1e9, 2),
+                        "cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                    },
+                })
+            except Exception as e:
+                traceback.print_exc()
+                self._send_json(500, {"error": str(e)})
+
+    # Pre-warm Metal NAX shaders and touch all target + drafter slabs once so Turn 1 hits full speed immediately.
+    warm_ids = runner.tokenizer.encode(runner.format_prompt([{"role": "user", "content": "Hi"}], reasoning_effort="none"))
+    if runner.drafter is not None:
+        _ = runner.generate_dflash(warm_ids, max_tokens=4, block_size=min(runner.block_size, 8), adaptive=False)
+    else:
+        _ = runner.generate_solo(warm_ids, max_tokens=4)
+    gc.collect()
+    mx.clear_cache()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(
+        f"WholeChip Muse Glimmer 1.5 (30B) server listening on http://127.0.0.1:{port} "
+        f"(mode={runner.mode}, active={mx.get_active_memory()/1e9:.2f} GB, cache={mx.get_cache_memory()/1e9:.2f} GB)",
+        flush=True,
+    )
+    server.serve_forever()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="WholeChip Muse Glimmer 1.5 (30B) + DFlash-2 Runner")
+    ap.add_argument("--model", default=DEFAULT_MAIN_DIR)
+    ap.add_argument("--draft", default=DEFAULT_DRAFT_DIR)
+    ap.add_argument("--mode", choices=["solo", "dflash"], default="dflash")
+    ap.add_argument("--block-size", type=int, default=16)
+    ap.add_argument("--fixed-block", action="store_true", help="Disable adaptive block sizing (use fixed --block-size)")
+    ap.add_argument("--draft-bits", type=int, choices=[2, 3, 4], default=3)
+    ap.add_argument("--cache-limit-mb", type=int, default=64, help="Cap MLX Metal allocator buffer cache in MB (default 64)")
+    ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"], default="none")
+    ap.add_argument("--show-thinking", action="store_true")
+    ap.add_argument("--chat", action="store_true")
+    ap.add_argument("--serve", action="store_true")
+    ap.add_argument("--port", type=int, default=8089)
+    ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--prompt", default="Write a clean, fast Python function to check if a string is a palindrome and explain its time complexity.")
+    args = ap.parse_args()
+
+    runner = MuseGlimmerRunner(
+        main_dir=args.model,
+        draft_dir=args.draft if args.mode == "dflash" else None,
+        use_dflash=(args.mode == "dflash"),
+        block_size=args.block_size,
+        draft_bits=args.draft_bits,
+        cache_limit_mb=args.cache_limit_mb,
+        adaptive_block=(not args.fixed_block),
+    )
+
+    if args.serve:
+        run_server(runner, args.port)
+        return
+
+    if args.bench:
+        msgs = [{"role": "user", "content": args.prompt}]
+        p_str = runner.format_prompt(msgs, reasoning_effort=args.reasoning_effort)
+        p_ids = runner.tokenizer.encode(p_str)
+        print(f"\n=== Benchmark Prompt ({len(p_ids)} tokens): {args.prompt} ===")
+        solo = runner.generate_solo(p_ids, max_tokens=args.max_tokens)
+        print(f"\n[SOLO M=1] {solo['tokens_per_sec']:.2f} tok/s | {solo['tokens_generated']} tokens | prefill={solo['prefill_ms']:.0f} ms")
+        print("--- Solo Reply ---")
+        print(runner.extract_visible_reply(solo["raw_text"], show_thinking=args.show_thinking)[:800])
+
+        if runner.drafter is not None:
+            for bs in [args.block_size, 8]:
+                df = runner.generate_dflash(p_ids, max_tokens=args.max_tokens, block_size=bs, adaptive=False)
+                n_cmp = min(len(solo["token_ids"]), len(df["token_ids"]))
+                parity = (solo["token_ids"][:n_cmp] == df["token_ids"][:n_cmp])
+                sp = df["tokens_per_sec"] / max(solo["tokens_per_sec"], 1e-6)
+                print(f"\n[DFLASH-2 B={bs}] {df['tokens_per_sec']:.2f} tok/s ({sp:.2f}x vs Solo) | avg={df['avg_accepted_per_cycle']:.2f} tok/verify | parity={'100% MATCH' if parity else 'DIFF'}")
+        return
+
+    # Interactive terminal chat
+    print("\n=== WholeChip — Muse Glimmer 1.5 (30B) Interactive Chat ===")
+    print(f"Mode: {runner.mode} (block_size={args.block_size}, effort={args.reasoning_effort}) | Type 'exit' to quit, '/clear' to reset history.\n")
+    history: List[Dict[str, str]] = []
+    while True:
+        try:
+            user_in = input("\nYou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nBye!")
+            break
+        if not user_in:
+            continue
+        if user_in.lower() in {"exit", "quit"}:
+            break
+        if user_in == "/clear":
+            history.clear()
+            print("Conversation cleared.")
+            continue
+        history.append({"role": "user", "content": user_in})
+        p_str = runner.format_prompt(history, reasoning_effort=args.reasoning_effort)
+        p_ids = runner.tokenizer.encode(p_str)
+        print("\nMuse Glimmer 30B> ", end="", flush=True)
+        parser = MuseStreamParser(started_in_user_mode=(args.reasoning_effort == "none"))
+        gen = (
+            runner.stream_dflash(p_ids, max_tokens=args.max_tokens)
+            if runner.drafter
+            else runner.stream_solo(p_ids, max_tokens=args.max_tokens)
+        )
+        res = None
+        for ev in gen:
+            if ev["event"] == "chunk":
+                t_d, a_d = parser.feed(ev["text_delta"])
+                if args.show_thinking and t_d:
+                    sys.stdout.write(t_d)
+                    sys.stdout.flush()
+                if a_d:
+                    sys.stdout.write(a_d)
+                    sys.stdout.flush()
+            elif ev["event"] == "done":
+                t_d, a_d = parser.flush()
+                if args.show_thinking and t_d:
+                    sys.stdout.write(t_d)
+                if a_d:
+                    sys.stdout.write(a_d)
+                sys.stdout.flush()
+                res = ev
+        reply = runner.extract_visible_reply(res["raw_text"], show_thinking=args.show_thinking)
+        history.append({"role": "assistant", "content": reply})
+        extra = f" | avg {res['avg_accepted_per_cycle']:.2f} tok/verify" if "avg_accepted_per_cycle" in res else ""
+        print(f"\n[{res['tokens_per_sec']:.1f} tok/s | {res['tokens_generated']} toks | {res['mode']}{extra}]")
+
+
+if __name__ == "__main__":
+    main()

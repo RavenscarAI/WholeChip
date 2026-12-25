@@ -1,0 +1,41 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdata
+*.dSYM.zip
+*.dSYM
+
+# Python (should never be in repo per rule 9)
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Large data, checkpoints, and run artifacts
+data/
+runs/
+checkpoints/
+*.bin
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.npz
+*.npy
+*.e5
+*.mil.bin
+
+# Logs & scratch
+*.log
+.tmp/
+scratch/
+dist/

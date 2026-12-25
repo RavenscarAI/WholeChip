@@ -1,0 +1,245 @@
+{
+  "checks" : [
+    {
+      "id" : "classes_and_methods_present",
+      "status" : "passed",
+      "summary" : "All 4 private classes and 9 required selectors resolved",
+      "title" : "Door 1 classes and selectors present"
+    },
+    {
+      "id" : "compile_load_eval_unload",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999827460162,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00048828125,
+        "meanAbsError" : 0.00016274967
+      },
+      "status" : "passed",
+      "summary" : "Smallest add(x, x) program ran and matched CPU reference",
+      "title" : "Compile, load, evaluate, unload",
+      "tolerance" : "max_abs <= 0.02, cosine >= 0.9999"
+    },
+    {
+      "details" : {
+        "fp16_median_ms" : "0.3162",
+        "fp16_speedup" : "1.23x",
+        "fp32_median_ms" : "0.3880"
+      },
+      "id" : "buffer_types_fp32_fp16",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999829412445,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00048828125,
+        "meanAbsError" : 0.00016178266
+      },
+      "status" : "passed",
+      "summary" : "Both fp32 (0.388 ms) and fp16 (0.316 ms) work; fp16 speedup 1.23x",
+      "title" : "fp32 and fp16 buffers, in and out",
+      "tolerance" : "finite output, cosine >= 0.9999"
+    },
+    {
+      "id" : "op_add",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999639748949,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00092971325,
+        "meanAbsError" : 0.00017970949
+      },
+      "status" : "passed",
+      "summary" : "Matches Accelerate fp32 add",
+      "title" : "Arithmetic: add",
+      "tolerance" : "max_abs <= 0.01, cosine >= 0.9999"
+    },
+    {
+      "id" : "op_multiply",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999476736022,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.0006438494,
+        "meanAbsError" : 6.693141e-05
+      },
+      "status" : "passed",
+      "summary" : "Matches Accelerate fp32 mul",
+      "title" : "Arithmetic: multiply",
+      "tolerance" : "max_abs <= 0.01, cosine >= 0.9999"
+    },
+    {
+      "id" : "op_softmax",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999998183313551,
+        "hasNonFinite" : false,
+        "maxAbsError" : 2.289284e-05,
+        "meanAbsError" : 2.1077144e-06
+      },
+      "status" : "passed",
+      "summary" : "Matches Accelerate fp32 softmax",
+      "title" : "Arithmetic: softmax",
+      "tolerance" : "max_abs <= 5e-3, cosine >= 0.9999"
+    },
+    {
+      "id" : "op_matmul",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999998787344855,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00036776066,
+        "meanAbsError" : 5.9122605e-05
+      },
+      "status" : "passed",
+      "summary" : "128x128 matmul matches vDSP fp32",
+      "title" : "Arithmetic: matmul",
+      "tolerance" : "max_abs <= 2e-2, cosine >= 0.9999"
+    },
+    {
+      "id" : "op_conv1x1",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999998797102275,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.0004685223,
+        "meanAbsError" : 8.367771e-05
+      },
+      "status" : "passed",
+      "summary" : "256x256x64 conv1x1 matches vDSP fp32",
+      "title" : "Arithmetic: 1x1 conv",
+      "tolerance" : "max_abs <= 2e-2, cosine >= 0.9999"
+    },
+    {
+      "details" : {
+        "equal_size" : "ok",
+        "unequal_size" : "ok"
+      },
+      "id" : "multiple_inputs",
+      "status" : "passed",
+      "summary" : "equal=ok; unequal=ok",
+      "title" : "Two inputs: equal size, then unequal size"
+    },
+    {
+      "details" : {
+        "declared_order" : "c_plus3, a_plus1, b_plus2",
+        "observed_order" : "a_plus1, b_plus2, c_plus3",
+        "sample_values" : "11.0, 12.0, 13.0"
+      },
+      "id" : "three_outputs",
+      "status" : "passed",
+      "summary" : "Returned [a_plus1, b_plus2, c_plus3] — alphabetical (not declaration order c_plus3, a_plus1, b_plus2)",
+      "title" : "Three outputs ordering"
+    },
+    {
+      "details" : {
+        "eval2_vs_w1_cos" : "-0.011412",
+        "w1_max_err" : "3.1781e-04",
+        "w2_max_err" : "2.9722e-04"
+      },
+      "id" : "dynamic_weights_in_input",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999998822191549,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00029721856,
+        "meanAbsError" : 5.887018e-05
+      },
+      "status" : "passed",
+      "summary" : "Output followed new weights with NO recompile (eval2 vs W2 cos=1.000000, vs W1 cos=-0.0114)",
+      "title" : "Weights packed in input, changed between evals",
+      "tolerance" : "cosine >= 0.9999 for both W1 and W2"
+    },
+    {
+      "details" : {
+        "eval1_vs_w1_cos" : "1.000000",
+        "eval2_vs_w1_cos" : "1.000000",
+        "eval2_vs_w2_cos" : "-0.007548"
+      },
+      "id" : "weight_file_rewrite_reload",
+      "metrics" : {
+        "cosineSimilarity" : -0.00754810429112678,
+        "hasNonFinite" : false,
+        "maxAbsError" : 1.2736062,
+        "meanAbsError" : 0.24281724
+      },
+      "status" : "wrong_numbers",
+      "summary" : "STALE WEIGHTS: output matched old W1 (cos=1.000000), NOT W2 (cos=-0.0075)",
+      "title" : "Weight file rewrite + unload\/reload",
+      "tolerance" : "eval2 cosine vs W2 >= 0.9999"
+    },
+    {
+      "id" : "compile_loop_200",
+      "status" : "skipped",
+      "summary" : "Skipped via --skip-compile-loop",
+      "title" : "Compile loop (up to 200)"
+    },
+    {
+      "details" : {
+        "causal_cos" : "1.000000",
+        "unmasked_cos" : "0.461740"
+      },
+      "id" : "fused_attention_causal_mask",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999998033975539,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.0002926886,
+        "meanAbsError" : 3.7830647e-05
+      },
+      "status" : "passed",
+      "summary" : "Causal mask HONOURED (causal cos=1.000000, unmasked cos=0.4617)",
+      "title" : "Fused SDPA with causal mask",
+      "tolerance" : "causal cosine >= 0.999"
+    },
+    {
+      "id" : "slice_offset_last_axis",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999998609077938,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00032129884,
+        "meanAbsError" : 4.72359e-05
+      },
+      "status" : "passed",
+      "summary" : "Matches reference (offsets 48, 16; width 32)",
+      "title" : "Two slices at different last-axis offsets feeding matmuls",
+      "tolerance" : "max_abs <= 2e-2, cosine >= 0.9999"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine (code=10): verifyBundleAtPath: invalid model",
+      "id" : "two_weight_files",
+      "status" : "failed",
+      "summary" : "Rejected on this macOS",
+      "title" : "Program with two BLOBFILE weight files"
+    },
+    {
+      "details" : {
+        "max_ms" : "0.6593",
+        "median_ms" : "0.3315",
+        "min_ms" : "0.1366",
+        "p95_ms" : "0.5575"
+      },
+      "id" : "near_empty_eval_latency",
+      "status" : "passed",
+      "summary" : "Median 0.3315 ms (331.5 µs), p95 0.5575 ms over 100 evals",
+      "title" : "Fixed cost of one near-empty evaluation"
+    },
+    {
+      "details" : {
+        "compile_ms" : "17.16",
+        "median_eval_ms" : "0.2522"
+      },
+      "id" : "door2_e5rt_spike",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999827980107,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00048828125,
+        "meanAbsError" : 0.00016329534
+      },
+      "status" : "passed",
+      "summary" : "e5rt ANE (0x4) ran: compile 17.2 ms, median eval 0.2522 ms (252.2 µs)",
+      "title" : "Door 2 spike: one op via e5rt",
+      "tolerance" : "max_abs <= 0.02, cosine >= 0.9999"
+    }
+  ],
+  "machine" : {
+    "chip" : "Apple M6",
+    "macOSBuild" : "26B131",
+    "macOSVersion" : "27.2.1",
+    "memoryBytes" : 17179869184,
+    "sipStatus" : "System Integrity Protection status: enabled.",
+    "swiftTarget" : "arm64-apple-macosx"
+  },
+  "timestampUTC" : "2026-12-24T03:01:51Z",
+  "weightUpdateSummary" : "- **Weights packed into input buffer (no recompile):** `passed` — Output followed new weights with NO recompile (eval2 vs W2 cos=1.000000, vs W1 cos=-0.0114)\n- **Weight file rewrite + unload\/reload (no recompile):** `wrong_numbers` — STALE WEIGHTS: output matched old W1 (cos=1.000000), NOT W2 (cos=-0.0075)"
+}

@@ -1,0 +1,154 @@
+{
+  "allGradientsPassed" : true,
+  "aneBackwardMs" : 22.766667,
+  "aneForwardMs" : 22.160458,
+  "blockShape" : {
+    "dim" : 768,
+    "heads" : 12,
+    "hidden" : 2048,
+    "rmsEps" : 1e-05,
+    "seq" : 256
+  },
+  "checks" : [
+    {
+      "cosineSimilarity" : 0.9999995266506725,
+      "count" : 196608,
+      "maxAbsError" : 0.0015728846,
+      "meanAbsError" : 0.000242932,
+      "name" : "fwd.y",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999999035468822,
+      "count" : 196608,
+      "maxAbsError" : 0.0011232346,
+      "meanAbsError" : 0.00011466187,
+      "name" : "bwd.dx",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999996593281479,
+      "count" : 768,
+      "maxAbsError" : 0.001069665,
+      "meanAbsError" : 0.00022831345,
+      "name" : "bwd.dGammaA",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999994108183274,
+      "count" : 589824,
+      "maxAbsError" : 0.0009619221,
+      "meanAbsError" : 0.00013062684,
+      "name" : "bwd.dWq",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999994019222198,
+      "count" : 589824,
+      "maxAbsError" : 0.000888139,
+      "meanAbsError" : 0.0001316795,
+      "name" : "bwd.dWk",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999997049898828,
+      "count" : 589824,
+      "maxAbsError" : 0.003602028,
+      "meanAbsError" : 0.00032282245,
+      "name" : "bwd.dWv",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999995375232358,
+      "count" : 589824,
+      "maxAbsError" : 0.0033261776,
+      "meanAbsError" : 0.00038825403,
+      "name" : "bwd.dWo",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999994281245129,
+      "count" : 768,
+      "maxAbsError" : 0.0021722913,
+      "meanAbsError" : 0.00055893685,
+      "name" : "bwd.dGammaF",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999995477603097,
+      "count" : 1572864,
+      "maxAbsError" : 0.0031965077,
+      "meanAbsError" : 0.00040373657,
+      "name" : "bwd.dW1",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999995719077179,
+      "count" : 1572864,
+      "maxAbsError" : 0.003136158,
+      "meanAbsError" : 0.00038247576,
+      "name" : "bwd.dW3",
+      "passed" : true
+    },
+    {
+      "cosineSimilarity" : 0.9999995462333516,
+      "count" : 1572864,
+      "maxAbsError" : 0.0043531656,
+      "meanAbsError" : 0.00064815587,
+      "name" : "bwd.dW2",
+      "passed" : true
+    }
+  ],
+  "chip" : "Apple M6",
+  "compileMs" : 295.191375,
+  "cosineThreshold" : 0.999,
+  "lossScaleUsed" : 256,
+  "macOSBuild" : "26B131",
+  "macOSVersion" : "27.2.1",
+  "memoryBytes" : 17179869184,
+  "placement" : {
+    "attentionBackward" : "ANE (Door 1 attention backward kernel)",
+    "attentionForward" : "ANE (Door 1 explicit causal mask + softmax + matmul)",
+    "ffnProjectionsForward" : "ANE (Door 1 dynamic fp16 matmul)",
+    "inputGradProjectionsBackward" : "ANE (Door 1 dynamic fp16 transposed matmul)",
+    "outputProjectionForward" : "ANE (Door 1 dynamic fp16 matmul)",
+    "qkvProjectionsForward" : "ANE (Door 1 dynamic fp16 matmul)",
+    "rmsNormAndSwiGLU" : "CPU fp32 (Accelerate \/ scalar exact)",
+    "weightGradientsBackward" : "CPU Accelerate AMX\/SME (async cblas_sgemm overlapped with ANE)"
+  },
+  "sipStatus" : "System Integrity Protection status: enabled.",
+  "smokeTest" : {
+    "elapsedMs" : 2894.094084,
+    "filePath" : "docs\/PLAN.md",
+    "finalLoss" : 3.0505939,
+    "hadNonFinite" : false,
+    "initialLoss" : 5.760697,
+    "lossHistorySampled" : [
+      5.760697,
+      3.4601274,
+      2.7446473,
+      3.0882857,
+      2.7331054,
+      2.953001,
+      2.4595695,
+      3.8594856,
+      3.2026982,
+      3.0748396,
+      3.0505939
+    ],
+    "lossScale" : 256,
+    "minLoss" : 2.4595695,
+    "msPerStep" : 14.47047042,
+    "numLayers" : 2,
+    "shape" : {
+      "dim" : 256,
+      "heads" : 4,
+      "hidden" : 512,
+      "rmsEps" : 1e-05,
+      "seq" : 128
+    },
+    "steps" : 200
+  },
+  "timestampUTC" : "2026-12-24T09:17:08Z",
+  "zeroCopyMetalVerified" : true
+}

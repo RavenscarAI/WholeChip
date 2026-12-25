@@ -1,0 +1,71 @@
+{
+  "durationSecondsPerPhase" : 2.5,
+  "gpuDeviceName" : "Apple M6",
+  "machine" : {
+    "chip" : "Apple M6",
+    "macOSBuild" : "26B131",
+    "macOSVersion" : "27.2.1",
+    "memoryBytes" : 17179869184,
+    "sipStatus" : "System Integrity Protection status: enabled.",
+    "swiftTarget" : "arm64-apple-macosx"
+  },
+  "medianANESolo" : 15.636779433488572,
+  "medianAllThree" : 28.86519908445721,
+  "medianCPUSolo" : 2.1136707849152905,
+  "medianFP8NAXAllThree" : 41.81164705808442,
+  "medianFP8NAXPlusANE" : 40.929866347671286,
+  "medianFP8NAXSolo" : 36.60284590703623,
+  "medianGPUPlusANE" : 26.668852478028064,
+  "medianGPUSolo" : 19.07022243979531,
+  "multiplierAllThree" : 1.5136267642175985,
+  "multiplierFP8NAXAllThreeVsFP16GPU" : 2.192509667366691,
+  "multiplierGPUPlusANE" : 1.398455238905662,
+  "timestampUTC" : "2026-12-24T12:25:11Z",
+  "trials" : [
+    {
+      "allANE" : 9.278849674438643,
+      "allCPU" : 1.9950761745475656,
+      "allGPU" : 17.517696333244018,
+      "allTotal" : 28.791622182230228,
+      "aneSoloTFLOPS" : 15.69247028829981,
+      "cpuSoloTFLOPS" : 2.1136707849152905,
+      "fp8NAXAllThreeTotal" : 41.81164705808442,
+      "fp8NAXPlusAneTotal" : 40.935530320187105,
+      "fp8NAXSoloTFLOPS" : 36.576882770532265,
+      "gpuPlusAneANE" : 8.975815358299435,
+      "gpuPlusAneGPU" : 17.420036952283976,
+      "gpuPlusAneTotal" : 26.39585231058341,
+      "gpuSoloTFLOPS" : 18.991528310920167
+    },
+    {
+      "allANE" : 9.491450484617678,
+      "allCPU" : 2.0045008243575957,
+      "allGPU" : 17.485563743042775,
+      "allTotal" : 28.98151505201805,
+      "aneSoloTFLOPS" : 15.636779433488572,
+      "cpuSoloTFLOPS" : 2.115455955876363,
+      "fp8NAXAllThreeTotal" : 41.85917030538701,
+      "fp8NAXPlusAneTotal" : 40.889998902906015,
+      "fp8NAXSoloTFLOPS" : 36.621409039467146,
+      "gpuPlusAneANE" : 9.458895925565487,
+      "gpuPlusAneGPU" : 17.91424952188087,
+      "gpuPlusAneTotal" : 27.373145447446355,
+      "gpuSoloTFLOPS" : 19.07022243979531
+    },
+    {
+      "allANE" : 9.432429886436717,
+      "allCPU" : 1.9869305311188152,
+      "allGPU" : 17.44583866690168,
+      "allTotal" : 28.86519908445721,
+      "aneSoloTFLOPS" : 15.533118408955191,
+      "cpuSoloTFLOPS" : 2.1131566589422213,
+      "fp8NAXAllThreeTotal" : 41.75015849538221,
+      "fp8NAXPlusAneTotal" : 40.929866347671286,
+      "fp8NAXSoloTFLOPS" : 36.60284590703623,
+      "gpuPlusAneANE" : 9.196038065835523,
+      "gpuPlusAneGPU" : 17.47281441219254,
+      "gpuPlusAneTotal" : 26.668852478028064,
+      "gpuSoloTFLOPS" : 19.07378011797907
+    }
+  ]
+}
