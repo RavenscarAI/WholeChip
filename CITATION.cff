@@ -11,6 +11,7 @@ authors:
     affiliation: Ravenscar AI
 repository-code: "https://github.com/RavenscarAI/WholeChip"
 url: "https://ravenscar.ai/wholechip"
+doi: "10.5281/zenodo.25623941"
 version: 0.2.0
 date-released: "2026-12-25"
 license: AGPL-3.0-only

@@ -2,7 +2,7 @@
 
 **Zero-Dependency Swift Metal 4.1 FP8 (`E4M3`) NAX Training, Apple M6 Neural Engine Probes, and Pipelined `ANE Teacher ‖ FP8 GPU Student` Distillation**
 
-**License:** [AGPL-3.0](LICENSE) + [Commercial License](COMMERCIAL-LICENSE.md) · **Tests:** 32/32 Passing · **Platform:** macOS Apple Silicon · **X:** [@RavenscarAI](https://x.com/RavenscarAI) · **Web:** [ravenscar.ai/wholechip](https://ravenscar.ai/wholechip)
+**License:** [AGPL-3.0](LICENSE) + [Commercial License](COMMERCIAL-LICENSE.md) · **DOI:** [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) · **Tests:** 32/32 Passing · **Platform:** macOS Apple Silicon · **X:** [@RavenscarAI](https://x.com/RavenscarAI) · **Web:** [ravenscar.ai/wholechip](https://ravenscar.ai/wholechip)
 
 ![WholeChip Metal 4.1 FP8 NAX Training Benchmarks on Stock 16 GB Apple M6](docs/assets/training-m6.png)
 
@@ -42,7 +42,7 @@
 
 ## Verified Benchmark Summary (Apple M6 `Mac18,5`, 16 GB, macOS 27.2.1)
 
-Full report with per-trial tables and every raw JSON/JSONL log: [`docs/results/v0.2.0-benchmarks-apple-m6-26b131.md`](docs/results/v0.2.0-benchmarks-apple-m6-26b131.md) · Technical report: [`docs/ZENODO-REPORT.md`](docs/ZENODO-REPORT.md).
+Full report with per-trial tables and every raw JSON/JSONL log: [`docs/results/v0.2.0-benchmarks-apple-m6-26b131.md`](docs/results/v0.2.0-benchmarks-apple-m6-26b131.md) · Technical report (Zenodo DOI): [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) ([`docs/ZENODO-REPORT.md`](docs/ZENODO-REPORT.md)).
 
 ### 1. Pure-Swift Training & Trained-Teacher Distillation (`tinystories_data00.bin`, `V=32,000`, Warm Medians)
 
@@ -140,6 +140,25 @@ open "dist/WholeChip.app"
 - **Training features:** `ne-train` supports cosine LR decay, optimizer-moment checkpointing, and held-out validation loss, but does not yet implement gradient clipping, multi-node distributed training, or general Hugging Face pretrained-weight loading. Scaling the Metal 4.1 FP8 training and ANE distillation architecture to larger unified-memory Mac Studios (e.g. 512 GB) is future roadmap intent, not implemented or benchmarked in `v0.2.0`.
 - **Simulated components clearly labeled:** `ne-serve --muse30b` and `ne-serve` (0.6B) use synthetic weights and simulated acceptance rates to measure verifier and ANE kernel timing — they do not perform real text generation. `QLoRAEngine.swift` quantizes and dequantizes weights to FP32 to measure quantization noise and does not reduce resident memory footprint.
 - **Python 30B runner (`scripts/muse_glimmer_chat.py`):** Uses Python, Apple MLX, and `mlx-lm` (not pure Swift), and requires `trust_remote_code=True` for NetProjects' `glimmer_trellis.py` decoder (default Hugging Face downloads are pinned to verified commit SHAs; see [SECURITY.md](SECURITY.md)).
+
+---
+
+## Citation
+
+If you use WholeChip or its Apple M6 / macOS 27.2 hardware probe results in your work, please cite the Zenodo technical report ([`CITATION.cff`](CITATION.cff)):
+
+```bibtex
+@misc{carter_scofield_fletcher_2026_wholechip,
+  author       = {Carter-Scofield, Barnaby and Fletcher, Jo},
+  title        = {{WholeChip: Metal 4.1 FP8 (E4M3) NAX Training, Apple M6 Neural Engine Probes, and Pipelined ANE||GPU Distillation}},
+  month        = dec,
+  year         = 2026,
+  publisher    = {Zenodo},
+  version      = {0.2.0},
+  doi          = {10.5281/zenodo.25623941},
+  url          = {https://doi.org/10.5281/zenodo.25623941}
+}
+```
 
 ---
 

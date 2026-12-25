@@ -2,7 +2,7 @@
 
 **Authors:** Barnaby Carter-Scofield & Jo Fletcher, Founders of Ravenscar AI  
 **Date:** December 25, 2026  
-**Version / Tag:** `v0.2.0` · **Repository:** https://github.com/RavenscarAI/WholeChip  
+**Version / Tag:** `v0.2.0` · **DOI:** https://doi.org/10.5281/zenodo.25623941 · **Repository:** https://github.com/RavenscarAI/WholeChip  
 **Website & Contact:** https://ravenscar.ai/wholechip · `hello@ravenscar.ai` · `@RavenscarAI`  
 **Hardware Under Test:** Stock 16 GB Apple M6 Mac mini (`Mac18,5`, `applegpu_g18g`, macOS `27.2.1` build `26B131`, Swift `6.4.4`, `mlx 0.33.0`, `mlx-lm 0.32.2`, SIP enabled)
 
