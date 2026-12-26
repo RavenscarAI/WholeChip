@@ -1,8 +1,7 @@
 {
   "mlx_version": "0.33.0",
-  "is_nax_available": true,
   "model": "Stories110M",
-  "params": 134114304,
+  "params": 134105856,
   "dtype": "bf16",
   "batch": 16,
   "micro": 1,
@@ -13,32 +12,32 @@
   "trials": [
     {
       "trial": 1,
-      "median_ms_per_step": 361.86,
-      "median_tok_per_sec": 11319.3,
-      "mean_tok_per_sec": 10459.5,
-      "wall_sec": 5.87,
-      "start_loss": 8.5686,
-      "end_loss": 6.1798
+      "median_ms_per_step": 376.555,
+      "median_tok_per_sec": 10877.5,
+      "mean_tok_per_sec": 10761.6,
+      "wall_sec": 5.71,
+      "start_loss": 8.5688,
+      "end_loss": 6.1799
     },
     {
       "trial": 2,
-      "median_ms_per_step": 357.22,
-      "median_tok_per_sec": 11466.2,
-      "mean_tok_per_sec": 10442.2,
-      "wall_sec": 5.88,
+      "median_ms_per_step": 379.671,
+      "median_tok_per_sec": 10788.3,
+      "mean_tok_per_sec": 10725.2,
+      "wall_sec": 5.73,
       "start_loss": 6.1651,
-      "end_loss": 6.2137
+      "end_loss": 6.2135
     },
     {
       "trial": 3,
-      "median_ms_per_step": 360.96,
-      "median_tok_per_sec": 11347.6,
-      "mean_tok_per_sec": 11169.7,
-      "wall_sec": 5.5,
-      "start_loss": 6.0217,
-      "end_loss": 5.7611
+      "median_ms_per_step": 377.072,
+      "median_tok_per_sec": 10862.6,
+      "mean_tok_per_sec": 10825.2,
+      "wall_sec": 5.68,
+      "start_loss": 6.0218,
+      "end_loss": 5.7612
     }
   ],
-  "median_of_trials_tok_per_sec": 11347.6,
-  "median_mean_tok_per_sec": 10459.5
+  "median_of_trials_tok_per_sec": 10862.6,
+  "median_mean_tok_per_sec": 10761.6
 }

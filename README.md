@@ -16,11 +16,11 @@
    - Uses Metal 4.1 (`0x40001`) `metal_fp8_e4m3_format` `matmul2d` (`64×128`, `sg=4`) with delayed activation scaling, direct-device NAX FlashAttention-2 (`6.25 KB` fwd / `8.25 KB` bwd SRAM), fused `QKV`/`W13`, coalesced transposed `wLMHead_T`, and hardware BF16 2D gradients and AdamW moments (`-755 MB` on Stories110M, `-2.62 GB` on 28L 447M).
    - **Warm 3-trial `Stories110M` (`134.11M`, untied `V=32k`, identical non-overlapping batches; `mlx 0.33.0` with `mx.metal.is_nax_available() == True`):**
      - `b=8, m=1`: **`26,549 tok/s`** vs WholeChip FP16 **`15,980 tok/s`** (`1.66×`) vs compiled Python `mlx 0.33.0` BF16 **`12,725 tok/s`** (**`2.09×`**; script: [`scripts/bench_mlx_stories110m.py`](scripts/bench_mlx_stories110m.py)).
-     - `b=8, m=4`: **`32,876 tok/s`** vs compiled Python `mlx 0.33.0` BF16 **`13,837 tok/s`** (**`2.38×`** at identical batch; idiomatic `b=32, m=1` MLX measured **`10,913 tok/s`**, `b=16, m=1` **`11,348 tok/s`**).
+     - `b=8, m=4`: **`32,876 tok/s`** vs compiled Python `mlx 0.33.0` BF16 **`13,837 tok/s`** (**`2.38×`** at identical batch; idiomatic `b=32, m=1` MLX measured **`11,688 tok/s`**, `b=16, m=1` **`10,863 tok/s`**).
      - `b=8, m=8`: **`34,251 tok/s`** vs compiled Python `mlx 0.33.0` BF16 **`14,263 tok/s`** (Trial 3; Trials 1–2 hit memory pressure in unrolled `mx.compile` on 16 GB — **`2.40×`**).
    - **Sustained 400-step convergence curve (`3.28M` unique tokens, `b=8, m=4`, cosine LR `3e-4 → 3e-5`, one seed, held-out validation across 64 unseen sequences):** FP8 reaches **`3.2388`** held-out val loss in **`108.2 s`** (`31,382 tok/s`) vs FP16 **`3.2105`** in **`180.0 s`** (`18,645 tok/s`) — **`1.66×`** wall-clock speedup (`1.68×` median step throughput, **`2.27×`** sustained vs MLX `b=8, m=4`) within **`+0.028` nats** (still widening slowly: `−0.012` at step 150, `+0.014` at 300, `+0.028` at 400). *Note: the trainer FP8 vs FP16 comparison also includes `matmul2d` attention/QKV fusion and BF16 grads/moments vs MPS + FP32 grads/moments; the clean precision A/B is the identical-kernel `4096³` control below.*
    - **Same-batch `Qwen3-0.6B-MHA` (`447.28M`, 28L MHA @ `V=32k`, synthetic init):** `b=4, m=4` FP8 **`8,794 tok/s`** vs FP16 **`4,916 tok/s`** (**`1.79×`** at identical batch); `b=8, m=4` FP8 reaches **`9,334 tok/s`**.
-   - **Same-kernel `4096³` hardware control (`ne-probe --whole-chip`):** Identical `matmul2d` (`64×128`, `sg=4`, `4096³`) achieves **`32.75 TFLOPS`** in FP8 vs **`15.92 TFLOPS`** in FP16 (**`2.06×`**); `MPSMatrixMultiplication` FP16 (`2048³`) measures **`18.07 TFLOPS`** (**`1.81×`**); `mlx 0.33.0` `4096³` measures **`14.79 TFLOPS`** (`float16`, **`2.21×`**) and **`14.87 TFLOPS`** (`bfloat16`, **`2.20×`**).
+   - **Same-kernel `4096³` hardware control (`ne-probe --whole-chip`):** Identical `matmul2d` (`64×128`, `sg=4`, `4096³`) achieves **`32.75 TFLOPS`** in FP8 vs **`15.92 TFLOPS`** in FP16 (**`2.06×`**); `MPSMatrixMultiplication` FP16 (`2048³`) measures **`18.07 TFLOPS`** (**`1.81×`**); `mlx 0.33.0` `4096³` measures **`15.26 TFLOPS`** (`float16`, **`2.15×`**) and **`15.30 TFLOPS`** (`bfloat16`, **`2.14×`**).
 2. **Verified Apple M6 / macOS 27.2.1 Neural Engine Hardware Probe Findings:**
    - Documents and verifies against CPU FP32 references: two-`BLOBFILE` rejection, stale cached weights on file rewrite + unload/reload, alphabetical multi-output ordering, `_ANECompiler` rejection of `constexpr_affine_dequantize` (int8), and **CPU-verified execution of `constexpr_lut_to_dense` (4-bit LUT weights)** (`cos = 1.000000`, `maxErr = 0.0004`, `lo-nibble-first` packing, `19.7 ms` compile, `169.9 µs` eval; `0.52 MB` vs `2.10 MB` input blob, noting compile-time memory expansion inside `aned` is not observable from user-space).
 3. **Single-`BLOBFILE` Spatial-Batched (`aneBatch=8`) Fused ANE Transformer + Pipelined `ANE Teacher ‖ FP8 GPU Student` Distillation:**
@@ -62,12 +62,12 @@ Full report with per-trial tables and every raw JSON/JSONL log: [`docs/results/v
 | Configuration | Median TFLOPS | Ratio vs MPS FP16 |
 | :--- | ---: | ---: |
 | CPU Solo (Accelerate AMX/SME FP32 `1024³`) | 2.10 TF | 0.12× |
-| Python `mlx 0.33.0` FP16 / BF16 (`4096³`, `is_nax_available=True`) | 14.79 / 14.87 TF | 0.82× |
+| Python `mlx 0.33.0` FP16 / BF16 (`4096³`, `is_nax_available=True`) | 15.26 / 15.30 TF | 0.84×–0.85× |
 | Metal 4.1 NAX `matmul2d` **FP16 control** (`64×128`, `4096³`) | 15.92 TF | 0.88× |
 | ANE Solo (FP16 `4× conv1x1` `2048×2048×256`) | 17.85 TF | 0.99× |
 | Metal MPS FP16 Solo (`4× 2048³`) | 18.07 TF | 1.00× |
 | FP16 GPU + ANE + CPU Simultaneous | 27.95 TF | 1.55× |
-| **Metal 4.1 NAX `matmul2d` FP8 `E4M3` (`64×128`, `4096³`)** | **32.75 TF** | **1.81×** (**2.06×** vs NAX FP16 · **2.20×** vs MLX BF16) |
+| **Metal 4.1 NAX `matmul2d` FP8 `E4M3` (`64×128`, `4096³`)** | **32.75 TF** | **1.81×** (**2.06×** vs NAX FP16 · **2.14×** vs MLX BF16) |
 | Mixed-Precision Aggregate (FP8 NAX + ANE FP16 + CPU FP32) | 35.59 TF | 1.97× (1.09× vs FP8 solo) |
 
 ### 3. Optional Python 30B Runner (`scripts/muse_glimmer_chat.py`, MLX + `mlx-lm`)
