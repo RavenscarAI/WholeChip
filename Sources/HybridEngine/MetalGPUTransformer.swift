@@ -88,13 +88,14 @@ public final class MetalGPUTransformer: @unchecked Sendable {
         }
         let t16 = measure(p16)
         let t8 = measure(p8)
-        // Require measurable hardware acceleration (>1.15x over FP16 matmul2d) so GPUs that emulate FP8 (e.g. M4) stay on FP16.
+        // Require measurable hardware acceleration (>=1.15x over FP16 matmul2d) so pre-M6 GPUs
+        // without hardware FP8 acceleration (e.g. M4/M5) stay on FP16.
         return t8.isFinite && t16.isFinite && t8 > 0 && (t16 / t8) >= 1.15
     }()
 
     /// Returns true if the current Apple Silicon GPU both compiles Metal 4.1 FP8 E4M3 `matmul2d` AND
     /// accelerates it measurably faster (`>= 1.15x`) than identical FP16 `matmul2d` (preventing slow
-    /// emulated FP8 fallback on pre-M5 GPUs).
+    /// non-accelerated FP8 fallback on pre-M6 GPUs).
     public static func supportsHardwareFP8() -> Bool {
         hardwareFP8Cache
     }

@@ -1,0 +1,44 @@
+{
+  "mlx_version": "0.33.0",
+  "is_nax_available": true,
+  "model": "Stories110M",
+  "params": 134114304,
+  "dtype": "bf16",
+  "batch": 16,
+  "micro": 1,
+  "seq": 256,
+  "toks_per_step": 4096,
+  "warmup_steps": 4,
+  "steps_per_trial": 15,
+  "trials": [
+    {
+      "trial": 1,
+      "median_ms_per_step": 361.86,
+      "median_tok_per_sec": 11319.3,
+      "mean_tok_per_sec": 10459.5,
+      "wall_sec": 5.87,
+      "start_loss": 8.5686,
+      "end_loss": 6.1798
+    },
+    {
+      "trial": 2,
+      "median_ms_per_step": 357.22,
+      "median_tok_per_sec": 11466.2,
+      "mean_tok_per_sec": 10442.2,
+      "wall_sec": 5.88,
+      "start_loss": 6.1651,
+      "end_loss": 6.2137
+    },
+    {
+      "trial": 3,
+      "median_ms_per_step": 360.96,
+      "median_tok_per_sec": 11347.6,
+      "mean_tok_per_sec": 11169.7,
+      "wall_sec": 5.5,
+      "start_loss": 6.0217,
+      "end_loss": 5.7611
+    }
+  ],
+  "median_of_trials_tok_per_sec": 11347.6,
+  "median_mean_tok_per_sec": 10459.5
+}
