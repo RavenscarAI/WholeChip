@@ -24,7 +24,7 @@ Every benchmark script and raw log is committed in this repository. Community pr
      - `b=8, m=8`: **`34,251 tok/s`** vs compiled Python `mlx 0.33.0` BF16 **`14,263 tok/s`** (Trial 3; Trials 1–2 hit memory pressure in unrolled `mx.compile` on 16 GB; **`2.40×`**).
    - **Sustained 400-step convergence curve (`3.28M` unique tokens, `b=8, m=4`, cosine LR `3e-4 → 3e-5`, one seed, held-out validation across 64 unseen sequences):** FP8 reaches **`3.2388`** held-out val loss in **`108.2 s`** (`31,382 tok/s`) vs FP16 **`3.2105`** in **`180.0 s`** (`18,645 tok/s`), a **`1.66×`** wall-clock speedup (`1.68×` median step throughput, **`2.27×`** sustained vs MLX `b=8, m=4`) within **`+0.028` nats** (still widening slowly: `−0.012` at step 150, `+0.014` at 300, `+0.028` at 400). *Note: the trainer FP8 vs FP16 comparison also includes `matmul2d` attention/QKV fusion and BF16 grads/moments vs MPS + FP32 grads/moments; the clean precision A/B is the identical-kernel `4096³` control below.*
    - **Same-batch `Qwen3-0.6B-MHA` (`447.28M`, 28L MHA @ `V=32k`, synthetic init):** `b=4, m=4` FP8 **`8,794 tok/s`** vs FP16 **`4,916 tok/s`** (**`1.79×`** at identical batch); `b=8, m=4` FP8 reaches **`9,334 tok/s`**.
-   - **Same-kernel `4096³` hardware control (`ne-probe --whole-chip`):** Identical `matmul2d` (`64×128`, `sg=4`, `4096³`) achieves **`32.75 TFLOPS`** in FP8 vs **`15.92 TFLOPS`** in FP16 (**`2.06×`**); `MPSMatrixMultiplication` FP16 (`2048³`) measures **`18.07 TFLOPS`** (**`1.81×`**); `mlx 0.33.0` `4096³` measures **`15.26 TFLOPS`** (`float16`, **`2.15×`**) and **`15.30 TFLOPS`** (`bfloat16`, **`2.14×`**).
+   - **Same-kernel `4096³` hardware control (`ne-probe --whole-chip --trials 3`):** On a cool-start 3-trial run ([`whole-chip-apple-m6-26b131-v0.2.1-cool.json`](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.json)), identical `matmul2d` (`64×128`, `sg=4`, `4096³`) achieves **`35.45 TFLOPS`** in FP8 vs **`17.46 TFLOPS`** in FP16 (**`2.03×`**), MPS FP16 (`2048³`) measures **`18.96 TFLOPS`**, and FP8 NAX + ANE + CPU simultaneous reaches **`42.03 TFLOPS`** (`42.07 / 42.03 / 41.88 TF`, **`2.22×`** vs MPS FP16). Under sustained warm thermal load (`v0.2.0` [`whole-chip-apple-m6-26b131.json`](docs/results/whole-chip-apple-m6-26b131.json)), FP8 NAX measures **`32.75 TFLOPS`** vs **`15.92 TFLOPS`** NAX FP16 (**`2.06×`**) and **`35.59 TFLOPS`** whole-chip (`1.97×` vs `18.07 TF` MPS FP16); `mlx 0.33.0` `4096³` measures **`15.26 TFLOPS`** (`float16`) and **`15.30 TFLOPS`** (`bfloat16`, **`2.14×–2.32×`**).
 2. **Verified Apple M6 / macOS 27.2.1 Neural Engine Hardware Probe Findings:**
    - Documents and verifies against CPU FP32 references: two-`BLOBFILE` rejection, stale cached weights on file rewrite + unload/reload, alphabetical multi-output ordering, `_ANECompiler` rejection of `constexpr_affine_dequantize` (int8), and **CPU-verified execution of `constexpr_lut_to_dense` (4-bit LUT weights)** (`cos = 1.000000`, `maxErr = 0.0004`, `lo-nibble-first` packing, `19.7 ms` compile, `169.9 µs` eval; `0.52 MB` vs `2.10 MB` input blob, noting compile-time memory expansion inside `aned` is not observable from user-space).
 3. **Single-`BLOBFILE` Spatial-Batched (`aneBatch=8`) Fused ANE Transformer + Pipelined `ANE Teacher ‖ FP8 GPU Student` Distillation:**
@@ -48,7 +48,7 @@ Every benchmark script and raw log is committed in this repository. Community pr
 
 ## Verified Benchmark Summary (Apple M6 `Mac18,5`, 16 GB, macOS 27.2.1)
 
-Full training & probe report: [`docs/results/v0.2.0-benchmarks-apple-m6-26b131.md`](docs/results/v0.2.0-benchmarks-apple-m6-26b131.md) · `v0.2.1` raw logs: [`muse30b-real-weights-bench.json`](docs/results/logs/muse30b-real-weights-bench.json), [`trellis-metal3-vs-plain-m6.json`](docs/results/logs/trellis-metal3-vs-plain-m6.json), [`muse30b-apple-m6-26b131.json`](docs/results/muse30b-apple-m6-26b131.json), [`whole-chip-apple-m1-26c62.md`](docs/results/whole-chip-apple-m1-26c62.md) · Technical report (Zenodo `v0.2.0` DOI): [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) ([`docs/ZENODO-REPORT.md`](docs/ZENODO-REPORT.md)).
+Full training & probe report: [`docs/results/v0.2.0-benchmarks-apple-m6-26b131.md`](docs/results/v0.2.0-benchmarks-apple-m6-26b131.md) · `v0.2.1` raw logs: [`whole-chip-apple-m6-26b131-v0.2.1-cool.md`](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.md), [`ne4-speculative-serve-apple-m6-26b131.md`](docs/results/ne4-speculative-serve-apple-m6-26b131.md), [`muse30b-apple-m6-26b131.json`](docs/results/muse30b-apple-m6-26b131.json), [`muse30b-real-weights-bench.json`](docs/results/logs/muse30b-real-weights-bench.json), [`trellis-metal3-vs-plain-m6.json`](docs/results/logs/trellis-metal3-vs-plain-m6.json), [`whole-chip-apple-m1-26c62.md`](docs/results/whole-chip-apple-m1-26c62.md) · Technical report (Zenodo `v0.2.0` DOI): [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) ([`docs/ZENODO-REPORT.md`](docs/ZENODO-REPORT.md)).
 
 ### 1. Pure-Swift Training & Trained-Teacher Distillation (`tinystories_data00.bin`, `V=32,000`, Warm Medians)
 
@@ -65,16 +65,18 @@ Full training & probe report: [`docs/results/v0.2.0-benchmarks-apple-m6-26b131.m
 
 ### 2. Whole-Chip Synthetic Compute Controls (`ne-probe --whole-chip --trials 3`)
 
-| Configuration | Median TFLOPS | Ratio vs MPS FP16 |
-| :--- | ---: | ---: |
-| CPU Solo (Accelerate AMX/SME FP32 `1024³`) | 2.10 TF | 0.12× |
-| Python `mlx 0.33.0` FP16 / BF16 (`4096³`, `is_nax_available=True`) | 15.26 / 15.30 TF | 0.84×–0.85× |
-| Metal 4.1 NAX `matmul2d` **FP16 control** (`64×128`, `4096³`) | 15.92 TF | 0.88× |
-| ANE Solo (FP16 `4× conv1x1` `2048×2048×256`) | 17.85 TF | 0.99× |
-| Metal MPS FP16 Solo (`4× 2048³`) | 18.07 TF | 1.00× |
-| FP16 GPU + ANE + CPU Simultaneous | 27.95 TF | 1.55× |
-| **Metal 4.1 NAX `matmul2d` FP8 `E4M3` (`64×128`, `4096³`)** | **32.75 TF** | **1.81×** (**2.06×** vs NAX FP16 · **2.14×** vs MLX BF16) |
-| Mixed-Precision Aggregate (FP8 NAX + ANE FP16 + CPU FP32) | 35.59 TF | 1.97× (1.09× vs FP8 solo) |
+*Both cool-start (`v0.2.1`: [`whole-chip-apple-m6-26b131-v0.2.1-cool.json`](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.json)) and sustained warm (`v0.2.0`: [`whole-chip-apple-m6-26b131.json`](docs/results/whole-chip-apple-m6-26b131.json)) 3-trial medians are committed side-by-side.*
+
+| Configuration | Cool-Start Median (`v0.2.1`) | Warm Median (`v0.2.0`) | Ratio vs MPS FP16 |
+| :--- | ---: | ---: | :--- |
+| CPU Solo (Accelerate AMX/SME FP32 `1024³`) | 2.11 TF | 2.10 TF | 0.11×–0.12× |
+| Python `mlx 0.33.0` FP16 / BF16 (`4096³`, `is_nax_available=True`) | — | 15.26 / 15.30 TF | 0.84×–0.85× |
+| Metal 4.1 NAX `matmul2d` **FP16 control** (`64×128`, `4096³`) | 17.46 TF | 15.92 TF | 0.88×–0.92× |
+| ANE Solo (FP16 `4× conv1x1` `2048×2048×256`) | 15.56 TF | 17.85 TF | 0.82×–0.99× |
+| Metal MPS FP16 Solo (`4× 2048³`) | 18.96 TF | 18.07 TF | 1.00× |
+| FP16 GPU + ANE + CPU Simultaneous | 30.84 TF | 27.95 TF | 1.55×–1.63× |
+| **Metal 4.1 NAX `matmul2d` FP8 `E4M3` (`64×128`, `4096³`)** | **35.45 TF** | **32.75 TF** | **1.81×–1.87×** (**2.03×–2.06×** NAX FP16 · **2.14×–2.32×** MLX BF16) |
+| **Mixed-Precision Aggregate (FP8 NAX + ANE FP16 + CPU FP32)** | **42.03 TF** | **35.59 TF** | **1.97×–2.22×** (`42.07 / 42.03 / 41.88 TF` across 3 cool trials) |
 
 ### 3. Optional Python 30B Runner (`scripts/muse_glimmer_chat.py`, MLX + `mlx-lm`)
 
@@ -96,7 +98,7 @@ Raw log: [`docs/results/logs/muse30b-real-weights-bench.json`](docs/results/logs
 - **`Reference`:** Independent FP32 CPU/Accelerate reference ops and full transformer forward/backward gradient checks (including finite-difference tests).
 - **`Engine`:** Dynamic-weight ANE transformer blocks (`PersistentANELM`), spatial-batched single-`BLOBFILE` `FrozenANETeacher`, SIMD `vImage` conversions, decoupled AdamW/SGD with NaN/Inf guards.
 - **`HybridEngine`:** Native runtime-compiled Metal 4.1 (`0x40001`) FP8 `E4M3` NAX + Direct-Device FlashAttention-2 + BF16 gradients/AdamW moments trainer (`--mode gpu|ane|hybrid|qlora|distill`), checkpoint save/resume with optimizer moments, cosine LR decay, and automatic FP16 fallback when hardware FP8 acceleration (`>= 1.15×` over FP16 `matmul2d`) is absent.
-- **`ServingEngine`:** Fused single-encoder Pure-Swift Metal 3.0/4.1 + ANE synthetic-weight architecture & bandwidth simulator (`ne-serve`: `138.7 tok/s` GPU solo → **`337.2 tok/s`** ANE+GPU speculative, `100% MATCH`, [`docs/results/ne4-speculative-serve-apple-m6-26b131.md`](docs/results/ne4-speculative-serve-apple-m6-26b131.md); `ne-serve --muse30b`: `13.06 tok/s` / `113.7 GB/s` solo → `37.83–90.78 tok/s` spec, `0.89–0.99 ms` ANE stand-in, `100% MATCH`, [`docs/results/muse30b-apple-m6-26b131.json`](docs/results/muse30b-apple-m6-26b131.json)) plus header-only sharded `.safetensors` inspector (`ne-serve --mlx-dir`). Real quantized weight loading into the Swift serving engine is not yet implemented.
+- **`ServingEngine`:** Fused single-encoder Pure-Swift Metal 3.0/4.1 + ANE synthetic-weight architecture & bandwidth simulator (`ne-serve`: `153.1 tok/s` GPU solo → **`376.6 tok/s`** ANE+GPU speculative, `100% MATCH`, [`docs/results/ne4-speculative-serve-apple-m6-26b131.md`](docs/results/ne4-speculative-serve-apple-m6-26b131.md); `ne-serve --muse30b`: `15.76 tok/s` / `137.2 GB/s` solo → `42.19–106.26 tok/s` spec, `0.89–0.94 ms` ANE stand-in, `100% MATCH`, [`docs/results/muse30b-apple-m6-26b131.json`](docs/results/muse30b-apple-m6-26b131.json)) plus header-only sharded `.safetensors` inspector (`ne-serve --mlx-dir`). Real quantized weight loading into the Swift serving engine is not yet implemented.
 - **`WholeChip.app`:** Native SwiftUI + Swift Charts macOS interface for training, hardware probing (with live probe execution and report provenance), synthetic serving simulation, and local 30B chat via the bundled Python/MLX server script.
 
 ---

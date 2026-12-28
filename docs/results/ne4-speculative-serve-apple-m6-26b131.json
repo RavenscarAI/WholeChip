@@ -1,6 +1,6 @@
 {
   "chip" : "Apple M6",
-  "draftCompileMs" : 181.025042,
+  "draftCompileMs" : 247.383958,
   "draftModel" : "ANE-FusedDraft-1L",
   "macOSBuild" : "26B131",
   "macOSVersion" : "27.2.1",
@@ -10,30 +10,30 @@
       "avgTokensPerVerify" : 3.5555555555555554,
       "draftK" : 3,
       "exactGreedyParity" : true,
-      "speculativeTokPerSec" : 321.24180033441775,
-      "speedup" : 2.3154180378525737,
-      "targetOnlyTokPerSec" : 138.74030308252773
+      "speculativeTokPerSec" : 334.890779532227,
+      "speedup" : 2.1879764236681907,
+      "targetOnlyTokPerSec" : 153.05959237475477
     },
     {
       "acceptanceRate" : 0.8225806451612904,
       "avgTokensPerVerify" : 4.923076923076923,
       "draftK" : 5,
       "exactGreedyParity" : true,
-      "speculativeTokPerSec" : 335.9515384026702,
-      "speedup" : 2.421441577814877,
-      "targetOnlyTokPerSec" : 138.74030308252773
+      "speculativeTokPerSec" : 355.4958125092866,
+      "speedup" : 2.3225974079356106,
+      "targetOnlyTokPerSec" : 153.05959237475477
     },
     {
       "acceptanceRate" : 0.8333333333333334,
       "avgTokensPerVerify" : 7.111111111111111,
       "draftK" : 8,
       "exactGreedyParity" : true,
-      "speculativeTokPerSec" : 337.2456178699624,
-      "speedup" : 2.430768928545273,
-      "targetOnlyTokPerSec" : 138.74030308252773
+      "speculativeTokPerSec" : 376.6433079941448,
+      "speedup" : 2.4607625183788695,
+      "targetOnlyTokPerSec" : 153.05959237475477
     }
   ],
   "targetModel" : "Target-28L-0.6B",
-  "timestampUTC" : "2026-12-28T03:25:46Z",
+  "timestampUTC" : "2026-12-28T05:05:03Z",
   "tokensGenerated" : 64
 }
