@@ -690,7 +690,7 @@ def _get_aux_kernel(gdict: dict, key: str):
             const uint sg   = simdgroup_index_in_threadgroup;
             const uint r    = threadgroup_position_in_grid.y;
             constexpr uint NBLK = XW / 128;
-            threadgroup float tg_ss[16];
+            threadgroup float tg_ss1[16], tg_ss2[16];
             float4 h_reg[4], res_reg[4];
             float ss1 = 0.0f;
             uint cnt = 0;
@@ -701,9 +701,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss1 += dot(hv, hv);
             }
             ss1 = simd_sum(ss1);
-            if (lane == 0) tg_ss[sg] = ss1;
+            if (lane == 0) tg_ss1[sg] = ss1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss1[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
             float ss2 = 0.0f;
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
@@ -718,9 +718,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss2 += dot(rf, rf);
             }
             ss2 = simd_sum(ss2);
-            if (lane == 0) tg_ss[sg] = ss2;
+            if (lane == 0) tg_ss2[sg] = ss2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss2[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
                 const uint b = blk * 128 + lane * 4;
@@ -759,7 +759,7 @@ def _get_aux_kernel(gdict: dict, key: str):
                 }
                 return;
             }
-            threadgroup float tg_ss[16];
+            threadgroup float tg_ss1[16], tg_ss2[16];
             float4 h_reg[4], res_reg[4];
             float ss1 = 0.0f;
             uint cnt = 0;
@@ -770,9 +770,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss1 += dot(hv, hv);
             }
             ss1 = simd_sum(ss1);
-            if (lane == 0) tg_ss[sg] = ss1;
+            if (lane == 0) tg_ss1[sg] = ss1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss1[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
             float ss2 = 0.0f;
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
@@ -787,9 +787,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss2 += dot(rf, rf);
             }
             ss2 = simd_sum(ss2);
-            if (lane == 0) tg_ss[sg] = ss2;
+            if (lane == 0) tg_ss2[sg] = ss2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss2[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
                 const uint b = blk * 128 + lane * 4;
@@ -829,7 +829,7 @@ def _get_aux_kernel(gdict: dict, key: str):
                 }
                 return;
             }
-            threadgroup float tg_ss[16];
+            threadgroup float tg_ss1[16], tg_ss2[16];
             float4 h_reg[4], res_reg[4];
             float ss1 = 0.0f;
             uint cnt = 0;
@@ -840,9 +840,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss1 += dot(hv, hv);
             }
             ss1 = simd_sum(ss1);
-            if (lane == 0) tg_ss[sg] = ss1;
+            if (lane == 0) tg_ss1[sg] = ss1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss1[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
             float ss2 = 0.0f;
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
@@ -857,9 +857,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss2 += dot(rf, rf);
             }
             ss2 = simd_sum(ss2);
-            if (lane == 0) tg_ss[sg] = ss2;
+            if (lane == 0) tg_ss2[sg] = ss2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss2[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
                 const uint b = blk * 128 + lane * 4;
@@ -884,7 +884,7 @@ def _get_aux_kernel(gdict: dict, key: str):
             const uint sg   = simdgroup_index_in_threadgroup;
             const uint r    = threadgroup_position_in_grid.y;
             constexpr uint NBLK = XW / 128;
-            threadgroup float tg_ss[16];
+            threadgroup float tg_ss1[16], tg_ss2[16];
             float4 h_reg[4], res_reg[4];
             float ss1 = 0.0f;
             uint cnt = 0;
@@ -895,9 +895,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss1 += dot(hv, hv);
             }
             ss1 = simd_sum(ss1);
-            if (lane == 0) tg_ss[sg] = ss1;
+            if (lane == 0) tg_ss1[sg] = ss1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss1[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
             float ss2 = 0.0f;
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
@@ -912,9 +912,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss2 += dot(rf, rf);
             }
             ss2 = simd_sum(ss2);
-            if (lane == 0) tg_ss[sg] = ss2;
+            if (lane == 0) tg_ss2[sg] = ss2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss2[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
                 const uint b = blk * 128 + lane * 4;
@@ -955,7 +955,7 @@ def _get_aux_kernel(gdict: dict, key: str):
                 }
                 return;
             }
-            threadgroup float tg_ss[16];
+            threadgroup float tg_ss1[16], tg_ss2[16];
             float4 h_reg[4], res_reg[4];
             float ss1 = 0.0f;
             uint cnt = 0;
@@ -966,9 +966,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss1 += dot(hv_v, hv_v);
             }
             ss1 = simd_sum(ss1);
-            if (lane == 0) tg_ss[sg] = ss1;
+            if (lane == 0) tg_ss1[sg] = ss1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss1[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
             float ss2 = 0.0f;
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
@@ -983,9 +983,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss2 += dot(rf, rf);
             }
             ss2 = simd_sum(ss2);
-            if (lane == 0) tg_ss[sg] = ss2;
+            if (lane == 0) tg_ss2[sg] = ss2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss2[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
                 const uint b = blk * 128 + lane * 4;
@@ -1029,7 +1029,7 @@ def _get_aux_kernel(gdict: dict, key: str):
                 }
                 return;
             }
-            threadgroup float tg_ss[16];
+            threadgroup float tg_ss1[16], tg_ss2[16];
             float4 h_reg[4], res_reg[4];
             float ss1 = 0.0f;
             uint cnt = 0;
@@ -1040,9 +1040,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss1 += dot(hv_v, hv_v);
             }
             ss1 = simd_sum(ss1);
-            if (lane == 0) tg_ss[sg] = ss1;
+            if (lane == 0) tg_ss1[sg] = ss1;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss1[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
             float ss2 = 0.0f;
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
@@ -1057,9 +1057,9 @@ def _get_aux_kernel(gdict: dict, key: str):
                 ss2 += dot(rf, rf);
             }
             ss2 = simd_sum(ss2);
-            if (lane == 0) tg_ss[sg] = ss2;
+            if (lane == 0) tg_ss2[sg] = ss2;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss2[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
             cnt = 0;
             for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
                 const uint b = blk * 128 + lane * 4;
@@ -3162,7 +3162,7 @@ def stq_nax_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array,
             output_dtypes=[mx.float16],
         )[0]
         if use_tm2:
-            S = 1
+            S = min(2 if op >= 512 else 1, it)
             return _get_nax_rotout_tm2_kernel(gdict, n)(
                 inputs=[h, trellis, svh, r_buf],
                 template=[("TO", x.dtype), ("N", n), ("IT", it), ("OW", dout), ("S", S)],
