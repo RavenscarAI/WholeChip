@@ -953,6 +953,7 @@ class MuseGlimmerRunner:
         draft_bits: int = 3,
         cache_limit_mb: int = 64,
         adaptive_block: bool = True,
+        enable_fusions: bool = True,
     ):
         # Cap MLX Metal allocator buffer cache so desktop 16 GB Macs NEVER hoard gigabytes of freed buffers or swap!
         mx.set_cache_limit(max(16, cache_limit_mb) * 1024 * 1024)
@@ -974,6 +975,7 @@ class MuseGlimmerRunner:
                 self._wired_cap_bytes = 0
         self._gen_lock = threading.Lock()
         self.adaptive_block = adaptive_block
+        self.enable_fusions = enable_fusions
         t0 = time.perf_counter()
         resolved_main = main_dir
         if not Path(main_dir).exists():
@@ -1065,16 +1067,19 @@ class MuseGlimmerRunner:
             cls = type(m)
             if cls.__name__ == "TrellisLinear":
                 gdict = getattr(cls.__call__, "__globals__", None) or {}
+                kernels_installed = False
                 # Install WholeChip's fused Metal 4.1 NAX + Pure Metal 3.0 simdgroup_half8x8 Trellis kernels
                 # AND model-level MLP/Attention/CenteredRMSNorm fusions!
-                try:
-                    sys.path.insert(0, str(Path(__file__).resolve().parent))
-                    import trellis_kernels as _tk
-                    _tk.install_trellis_kernels(cls, force_metal3=False)
-                    _tk.install_muse_model_fusions(self.model, cls)
-                    _tk.warmup_muse_trellis_shaders(self.model, cls, warmup_rows=(1, 16, 32))
-                except Exception as e:
-                    print(f"Info: optional WholeChip fusion hook skipped ({e})", flush=True)
+                if self.enable_fusions:
+                    try:
+                        sys.path.insert(0, str(Path(__file__).resolve().parent))
+                        import trellis_kernels as _tk
+                        _tk.install_trellis_kernels(cls, force_metal3=False)
+                        _tk.install_muse_model_fusions(self.model, cls)
+                        _tk.warmup_muse_trellis_shaders(self.model, cls, warmup_rows=(1, 16, 32))
+                        kernels_installed = True
+                    except Exception as e:
+                        print(f"Info: optional WholeChip fusion hook skipped ({e})", flush=True)
                 if getattr(cls, "path", None) == "fast":
                     if "_MANY" in gdict:
                         old_expr = "get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>()"
@@ -1091,13 +1096,19 @@ class MuseGlimmerRunner:
                     try:
                         probe = mx.zeros((2, m.din), dtype=mx.bfloat16)
                         mx.eval(m(probe))
-                        print("M6 NAX hardware matmul2d kernel ACTIVE (WholeChip fused MLP/Attn + runtime-R NAX!)", flush=True)
+                        if kernels_installed:
+                            print("M6 NAX hardware matmul2d kernel ACTIVE (WholeChip fused MLP/Attn + runtime-R NAX!)", flush=True)
+                        else:
+                            print("M6 NAX hardware matmul2d kernel ACTIVE (stock glimmer_trellis path)", flush=True)
                     except Exception as e:
                         cls.path = "plain"
                         cls.few_rows = 4
-                        print(f"Info: switched TrellisLinear multi-row path to WholeChip Metal 3.0 fused ({e})", flush=True)
-                else:
+                        mode_desc = "WholeChip Metal 3.0 fused" if kernels_installed else "stock plain()"
+                        print(f"Info: switched TrellisLinear multi-row path to {mode_desc} ({e})", flush=True)
+                elif kernels_installed:
                     print("WholeChip Pure Metal 3.0 Non-NAX Fused simdgroup_half8x8 Trellis kernel ACTIVE (M1-M4)!", flush=True)
+                else:
+                    print("Info: using stock glimmer_trellis non-NAX path (WholeChip Metal 3.0 kernels not installed)", flush=True)
                 break
 
     def format_prompt(self, messages: List[Dict[str, str]], reasoning_effort: str = "none") -> str:
@@ -1805,6 +1816,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"], default="none")
     ap.add_argument("--show-thinking", action="store_true")
+    ap.add_argument("--no-fusions", action="store_true", help="Disable WholeChip fused Trellis/MLP/Attn kernels (stock glimmer_trellis baseline)")
     ap.add_argument("--chat", action="store_true")
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=8089)
@@ -1820,6 +1832,7 @@ def main():
         draft_bits=args.draft_bits,
         cache_limit_mb=args.cache_limit_mb,
         adaptive_block=(not args.fixed_block),
+        enable_fusions=(not args.no_fusions),
     )
 
     if args.serve:

@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
+"""
+Numerical parity test suite for WholeChip's fused Sushi STQ Trellis Metal kernels
+(`scripts/trellis_kernels.py`), verifying:
+  1. Pure Metal 3.0 Non-NAX `stq_metal3_matmul` vs stock `plain()` across M = 1, 2, 4, 8, 16, 32
+  2. Metal 4.1 NAX `stq_nax_matmul` vs stock `plain()` (when NAX is available) across M = 1..32
+  3. `fused_trellis_mlp` vs unfused `down(silu(gate(x)) * up(x))` across M = 1, 4, 16 (NAX + Metal 3.0)
+  4. `fused_trellis_qkvg` vs unfused Q/K/V/G projections across M = 1, 4, 16 (NAX + Metal 3.0)
+  5. `fused_trellis_gated_oproj` vs unfused `o_proj(out * sigmoid(gate))` across M = 1, 4, 16 (NAX + Metal 3.0)
+  6. `_PrebakedRMSNorm` vs `CenteredRMSNorm` reference
+"""
+import argparse
+import importlib.util
+import json
+import struct
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import muse_glimmer_chat as mgc
+import trellis_kernels as tk
+
+_ST_DTYPE_MAP = {
+    "U32": (np.uint32, mx.uint32),
+    "I32": (np.int32, mx.int32),
+    "F16": (np.float16, mx.float16),
+    "BF16": (np.uint16, mx.bfloat16),
+    "F32": (np.float32, mx.float32),
+    "U8": (np.uint8, mx.uint8),
+}
+
+
+def _read_tensor(model_dir: Path, key: str) -> mx.array:
+    candidates = (key, f"language_model.{key}") if not key.startswith("language_model.") else (key,)
+    for fp in sorted(model_dir.glob("*.safetensors")):
+        with open(fp, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen))
+            found = next((c for c in candidates if c in hdr), None)
+            if found is None:
+                continue
+            meta = hdr[found]
+            start, end = meta["data_offsets"]
+            f.seek(8 + hlen + start)
+            raw = f.read(end - start)
+            np_dt, mx_dt = _ST_DTYPE_MAP[meta["dtype"]]
+            arr = np.frombuffer(raw, dtype=np_dt).reshape(meta["shape"]).copy()
+            return mx.array(arr).view(mx_dt) if meta["dtype"] == "BF16" else mx.array(arr, dtype=mx_dt)
+    raise KeyError(f"Tensor {key!r} not found in {model_dir}")
+
+
+def _cosine(a: mx.array, b: mx.array) -> float:
+    af = a.astype(mx.float32).reshape(-1)
+    bf = b.astype(mx.float32).reshape(-1)
+    num = mx.sum(af * bf)
+    den = mx.sqrt(mx.sum(af * af)) * mx.sqrt(mx.sum(bf * bf))
+    val = (num / mx.maximum(den, 1e-12)).item()
+    return float(val)
+
+
+def _max_abs_err(a: mx.array, b: mx.array) -> float:
+    return float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item())
+
+
+def _load_trellis_proj(gt_mod, model_dir: Path, prefix: str, din: int, dout: int):
+    t = _read_tensor(model_dir, f"{prefix}.trellis")
+    suh = _read_tensor(model_dir, f"{prefix}.suh")
+    svh = _read_tensor(model_dir, f"{prefix}.svh")
+    return gt_mod.TrellisLinear(t, suh, svh, din, dout)
+
+
+class _DummyAttn:
+    def __init__(self, q, k, v, g, o):
+        self.q_proj = q
+        self.k_proj = k
+        self.v_proj = v
+        self.gate_proj = g
+        self.o_proj = o
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Verify numerical parity of scripts/trellis_kernels.py on real layer weights")
+    ap.add_argument("--model", default=mgc.DEFAULT_MAIN_DIR)
+    ap.add_argument("--layer", type=int, default=26)
+    args = ap.parse_args()
+
+    model_dir = Path(args.model)
+    if not (model_dir / "glimmer_trellis.py").exists():
+        print(f"SKIP: local Muse Glimmer checkpoint not found at {model_dir}")
+        sys.exit(0)
+
+    mx.set_cache_limit(64 * 1024 * 1024)
+    mx.random.seed(2026)
+
+    spec = importlib.util.spec_from_file_location("wc_gt_test", str(model_dir / "glimmer_trellis.py"))
+    gt_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gt_mod)
+    cls = gt_mod.TrellisLinear
+    gdict = cls.__call__.__globals__
+    plain_ref_2d = gdict["plain"]
+    def plain_ref(proj, x):
+        orig = x.shape
+        y2 = plain_ref_2d(proj, x.reshape(-1, orig[-1]))
+        return y2.reshape(*orig[:-1], proj.dout)
+    has_nax = bool(gdict.get("NAX", False))
+
+    L = args.layer
+    gate = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.mlp.gate_proj", 6656, 19968)
+    up = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.mlp.up_proj", 6656, 19968)
+    down = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.mlp.down_proj", 19968, 6656)
+
+    q_p = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.self_attn.q_proj", 6656, 4096)
+    k_p = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.self_attn.k_proj", 6656, 256)
+    v_p = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.self_attn.v_proj", 6656, 256)
+    g_p = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.self_attn.gate_proj", 6656, 4096)
+    o_p = _load_trellis_proj(gt_mod, model_dir, f"model.layers.{L}.self_attn.o_proj", 4096, 6656)
+    attn = _DummyAttn(q_p, k_p, v_p, g_p, o_p)
+
+    checks = 0
+
+    # 1 & 2. Single-slab matmul: Metal 3.0 Non-NAX & Metal 4.1 NAX vs stock plain()
+    for M in (1, 2, 4, 8, 16, 32):
+        x = mx.random.normal((M, 6656), dtype=mx.bfloat16)
+        y_ref = plain_ref(gate, x)
+        y_m3 = tk.stq_metal3_matmul(gdict, gate.trellis, gate.suh, gate.svh, gate.dout, x)
+        mx.eval(y_ref, y_m3)
+        c = _cosine(y_ref, y_m3)
+        e = _max_abs_err(y_ref, y_m3)
+        assert c >= 0.99995, f"stq_metal3_matmul M={M} cos={c} err={e}"
+        checks += 1
+        if has_nax:
+            y_nax = tk.stq_nax_matmul(gdict, gate.trellis, gate.suh, gate.svh, gate.dout, x)
+            mx.eval(y_nax)
+            cn = _cosine(y_ref, y_nax)
+            en = _max_abs_err(y_ref, y_nax)
+            assert cn >= 0.99995, f"stq_nax_matmul M={M} cos={cn} err={en}"
+            checks += 1
+    print(f"[PASS] Single-slab matmul (M=1..32, Metal 3.0{' + NAX' if has_nax else ''}) vs plain()")
+
+    # 3, 4, 5. Model-level fusions across both Metal 3.0 and NAX paths
+    paths = ["plain", "fast"] if has_nax else ["plain"]
+    for path in paths:
+        cls.path = path
+        cls.few_rows = 1
+        for M in (1, 4, 16):
+            x3 = mx.random.normal((1, M, 6656), dtype=mx.bfloat16)
+
+            # Fused MLP vs reference
+            y_mlp_ref = plain_ref(down, nn.silu(plain_ref(gate, x3)) * plain_ref(up, x3))
+            y_mlp_fused = tk.fused_trellis_mlp(
+                gdict, cls, x3,
+                gate.trellis, gate.suh, gate.svh,
+                up.trellis, up.suh, up.svh,
+                down.trellis, down.suh, down.svh,
+                down.dout,
+            )
+            mx.eval(y_mlp_ref, y_mlp_fused)
+            cm = _cosine(y_mlp_ref, y_mlp_fused)
+            assert cm >= 0.9995, f"fused_trellis_mlp path={path} M={M} cos={cm}"
+            checks += 1
+
+            # Fused QKVG vs reference
+            q_ref, k_ref, v_ref, g_ref = plain_ref(q_p, x3), plain_ref(k_p, x3), plain_ref(v_p, x3), plain_ref(g_p, x3)
+            q_f, k_f, v_f, g_f = tk.fused_trellis_qkvg(gdict, cls, attn, x3)
+            mx.eval(q_ref, k_ref, v_ref, g_ref, q_f, k_f, v_f, g_f)
+            for tag, rr, ff in (("q", q_ref, q_f), ("k", k_ref, k_f), ("v", v_ref, v_f), ("g", g_ref, g_f)):
+                cq = _cosine(rr, ff)
+                assert cq >= 0.9999, f"fused_trellis_qkvg({tag}) path={path} M={M} cos={cq}"
+                checks += 1
+
+            # Fused Gated o_proj vs reference
+            xo = mx.random.normal((1, M, 4096), dtype=mx.bfloat16)
+            xg = mx.random.normal((1, M, 4096), dtype=mx.bfloat16)
+            o_ref = plain_ref(o_p, xo * mx.sigmoid(xg))
+            o_f = tk.fused_trellis_gated_oproj(gdict, cls, o_p, xo, xg)
+            mx.eval(o_ref, o_f)
+            co = _cosine(o_ref, o_f)
+            assert co >= 0.9995, f"fused_trellis_gated_oproj path={path} M={M} cos={co}"
+            checks += 1
+    print(f"[PASS] Fused MLP, QKVG, and Gated o_proj ({'/'.join(paths)}, M=1,4,16) vs plain() references")
+
+    # 6. Pre-baked CenteredRMSNorm parity
+    w_raw = mx.random.normal((6656,), dtype=mx.bfloat16) * 0.1
+    x_norm = mx.random.normal((1, 8, 6656), dtype=mx.bfloat16)
+    ref_norm = mx.fast.rms_norm(x_norm, 1.0 + w_raw, 1e-5)
+    prebaked = tk._PrebakedRMSNorm(1.0 + w_raw, 1e-5)(x_norm)
+    mx.eval(ref_norm, prebaked)
+    cnorm = _cosine(ref_norm, prebaked)
+    assert cnorm >= 0.999999 and _max_abs_err(ref_norm, prebaked) == 0.0
+    checks += 1
+    print(f"[PASS] _PrebakedRMSNorm bit-exact match (cos={cnorm:.6f})")
+
+    print(f"\nALL {checks}/{checks} trellis_kernels.py parity checks PASSED on L{L} ({mx.device_info().get('architecture', 'unknown')})!")
+
+
+if __name__ == "__main__":
+    main()

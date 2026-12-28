@@ -32,13 +32,15 @@ _ST_DTYPE_MAP = {
 
 
 def _read_safetensors_tensor(model_dir: Path, key: str) -> mx.array:
+    candidates = (key, f"language_model.{key}") if not key.startswith("language_model.") else (key,)
     for fp in sorted(model_dir.glob("*.safetensors")):
         with open(fp, "rb") as f:
             hlen = struct.unpack("<Q", f.read(8))[0]
             hdr = json.loads(f.read(hlen))
-            if key not in hdr:
+            found = next((c for c in candidates if c in hdr), None)
+            if found is None:
                 continue
-            meta = hdr[key]
+            meta = hdr[found]
             start, end = meta["data_offsets"]
             f.seek(8 + hlen + start)
             raw = f.read(end - start)
