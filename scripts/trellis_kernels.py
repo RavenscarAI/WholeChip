@@ -19,11 +19,15 @@ import mlx.nn as nn
 
 _STQ_M3_CACHE = {}
 _STQ_M3_V2_CACHE = {}
+_STQ_FEW_V2_CACHE = {}
 _STQ_FEW_MR_CACHE = {}
 _STQ_NAX_ROTOUT_CACHE = {}
+_STQ_NAX_ROTOUT_TM2_CACHE = {}
 _STQ_NAX_1OP_CACHE = {}
 _STQ_NAX_GU_CACHE = {}
+_STQ_NAX_GU_TM2_CACHE = {}
 _STQ_NAX_QKVG_CACHE = {}
+_STQ_NAX_QKVG_TM2_CACHE = {}
 _STQ_FEW_QKVG_CACHE = {}
 _STQ_M3_QKVG_CACHE = {}
 _STQ_M3_GU_CACHE = {}
@@ -31,12 +35,35 @@ _STQ_FEW_GU_CACHE = {}
 _STQ_AUX_CACHE = {}
 
 
+_STQ_DEC_FAST = """
+template <uint N> inline void stq_dec_fast(uint f, StqPos q, thread half2* v) {
+    constexpr uint MULT = MULT_, M0 = M0_, M1 = M1_;
+    if constexpr ((N & 7u) == 0u) {
+        constexpr uint S0 = (6u * N) >> 4, S1 = (4u * N) >> 4, S2 = (2u * N) >> 4;
+        const uint p0 = ((f >> S0) & 0xffffu) * MULT;
+        const uint p1 = ((f >> S1) & 0xffffu) * MULT;
+        const uint p2 = ((f >> S2) & 0xffffu) * MULT;
+        const uint p3 = ( f        & 0xffffu) * MULT;
+        const half2 a0 = as_type<half2>(p0 & M0), b0 = as_type<half2>(rotate(p0, uint(ROT_)) & M1); v[0] = half2(a0.x + a0.y, b0.x + b0.y);
+        const half2 a1 = as_type<half2>(p1 & M0), b1 = as_type<half2>(rotate(p1, uint(ROT_)) & M1); v[1] = half2(a1.x + a1.y, b1.x + b1.y);
+        const half2 a2 = as_type<half2>(p2 & M0), b2 = as_type<half2>(rotate(p2, uint(ROT_)) & M1); v[2] = half2(a2.x + a2.y, b2.x + b2.y);
+        const half2 a3 = as_type<half2>(p3 & M0), b3 = as_type<half2>(rotate(p3, uint(ROT_)) & M1); v[3] = half2(a3.x + a3.y, b3.x + b3.y);
+    } else {
+        stq_dec<N>(f, q, v);
+    }
+}
+"""
+
+
 def _stq_header(gdict: dict, n: int, extra: str = "") -> str:
     m_c, rot_c, a_c, b_c = gdict["ROWS"][n]
+    head = (
+        gdict["_HEAD"] + _STQ_DEC_FAST
+    )
     return (
         extra
         + gdict["_FWHT"]
-        + gdict["_HEAD"]
+        + head
         .replace("MULT_", f"{m_c}u")
         .replace("M0_", f"{a_c}u")
         .replace("M1_", f"{b_c}u")
@@ -315,6 +342,86 @@ def _get_aux_kernel(gdict: dict, key: str):
     return k
 
 
+def _get_few_v2_kernel(gdict: dict, n: int):
+    if n not in _STQ_FEW_V2_CACHE:
+        header = _stq_header(gdict, n)
+        src = """
+        const uint l = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const uint q = sg & 3u, sp = sg >> 2;
+        const uint ob = threadgroup_position_in_grid.x, op = ob * 4 + q;
+        const uint row = threadgroup_position_in_grid.y;
+        threadgroup float buf[S * 128];
+        const uint r = (l & 3u) * 2u;
+        const uint i0 = sp * IT / S, i1 = (sp + 1) * IT / S;
+        const device float* xr = x + row * IT * 16;
+        const device uint* w = t + (op * IT + i0) * N;
+        const StqPos ps = stq_pos<N>(l);
+        float4 acc = 0;
+        uint i = i0;
+        for (; i + 4 <= i1; i += 4, w += 4 * N) {
+            uint f[8]; float2 a[4], b[4];
+            #pragma clang loop unroll(full)
+            for (uint z = 0; z < 4; z++) {
+                f[2 * z]     = stq_fetch(w + z * N, ps);
+                f[2 * z + 1] = stq_fetch(w + z * N + N / 2, ps);
+                const device float* xt = xr + (i + z) * 16 + r;
+                a[z] = *(const device float2*)(xt);
+                b[z] = *(const device float2*)(xt + 8);
+            }
+            #pragma clang loop unroll(full)
+            for (uint z = 0; z < 4; z++) {
+                half2 v[4];
+                stq_dec_fast<N>(f[2 * z], ps, v);
+                acc.x += dot(a[z], float2(v[0])) + dot(b[z], float2(v[1]));
+                acc.y += dot(a[z], float2(v[2])) + dot(b[z], float2(v[3]));
+                stq_dec_fast<N>(f[2 * z + 1], ps, v);
+                acc.z += dot(a[z], float2(v[0])) + dot(b[z], float2(v[1]));
+                acc.w += dot(a[z], float2(v[2])) + dot(b[z], float2(v[3]));
+            }
+        }
+        for (; i < i1; i++, w += N) {
+            const device float* xt = xr + i * 16 + r;
+            const float2 a = *(const device float2*)(xt), b = *(const device float2*)(xt + 8);
+            half2 v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, v);
+            acc.x += dot(a, float2(v[0])) + dot(b, float2(v[1]));
+            acc.y += dot(a, float2(v[2])) + dot(b, float2(v[3]));
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
+            acc.z += dot(a, float2(v[0])) + dot(b, float2(v[1]));
+            acc.w += dot(a, float2(v[2])) + dot(b, float2(v[3]));
+        }
+        acc = quad_sum(acc) * 4096.0f;
+        if ((l & 3u) == 0) {
+            const uint c = l >> 2;
+            threadgroup float* y = buf + sp * 128 + q * 32 + c;
+            y[0] = acc.x; y[8] = acc.y; y[16] = acc.z; y[24] = acc.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float4 v = 0;
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < S; s++) v += *(threadgroup float4*)(buf + s * 128 + l * 4);
+            fwht128(v, l);
+            const uint bCol = ob * 128 + l * 4;
+            device TO* yOut = out + row * OW + bCol;
+            if (bCol + 3 < OW) {
+                v *= *(const device float4*)(d + bCol);
+                *(device vec<TO, 4>*)yOut = vec<TO, 4>(TO(v.x), TO(v.y), TO(v.z), TO(v.w));
+            } else {
+                for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(v[j] * float(d[bCol + j]));
+            }
+        }
+        """
+        _STQ_FEW_V2_CACHE[n] = mx.fast.metal_kernel(
+            name=f"wc_stq_few_v2_{n}",
+            input_names=["x", "t", "d"],
+            output_names=["out"],
+            source=src,
+            header=header,
+        )
+    return _STQ_FEW_V2_CACHE[n]
+
+
 def _get_few_mr_kernel(gdict: dict, n: int):
     if n not in _STQ_FEW_MR_CACHE:
         header = _stq_header(gdict, n)
@@ -337,23 +444,23 @@ def _get_few_mr_kernel(gdict: dict, n: int):
             uint f0 = stq_fetch(w, ps), f1 = stq_fetch(w + N / 2, ps);
             uint f2 = stq_fetch(w + N, ps), f3 = stq_fetch(w + N + N / 2, ps);
             half2 v0[4], v1[4];
-            stq_dec<N>(f0, ps, v0);
-            stq_dec<N>(f1, ps, v1);
+            stq_dec_fast<N>(f0, ps, v0);
+            stq_dec_fast<N>(f1, ps, v1);
             #pragma clang loop unroll(full)
             for (uint m = 0; m < MR; m++) {
                 const device float* xt = x + m * K + i * 16 + r;
-                const float2 a = float2(xt[0], xt[1]), b = float2(xt[8], xt[9]);
+                const float2 a = *(const device float2*)(xt), b = *(const device float2*)(xt + 8);
                 acc[m].x += dot(a, float2(v0[0])) + dot(b, float2(v0[1]));
                 acc[m].y += dot(a, float2(v0[2])) + dot(b, float2(v0[3]));
                 acc[m].z += dot(a, float2(v1[0])) + dot(b, float2(v1[1]));
                 acc[m].w += dot(a, float2(v1[2])) + dot(b, float2(v1[3]));
             }
-            stq_dec<N>(f2, ps, v0);
-            stq_dec<N>(f3, ps, v1);
+            stq_dec_fast<N>(f2, ps, v0);
+            stq_dec_fast<N>(f3, ps, v1);
             #pragma clang loop unroll(full)
             for (uint m = 0; m < MR; m++) {
                 const device float* xt = x + m * K + (i + 1) * 16 + r;
-                const float2 a = float2(xt[0], xt[1]), b = float2(xt[8], xt[9]);
+                const float2 a = *(const device float2*)(xt), b = *(const device float2*)(xt + 8);
                 acc[m].x += dot(a, float2(v0[0])) + dot(b, float2(v0[1]));
                 acc[m].y += dot(a, float2(v0[2])) + dot(b, float2(v0[3]));
                 acc[m].z += dot(a, float2(v1[0])) + dot(b, float2(v1[1]));
@@ -363,12 +470,12 @@ def _get_few_mr_kernel(gdict: dict, n: int):
         for (; i < i1; i++, w += N) {
             uint f0 = stq_fetch(w, ps), f1 = stq_fetch(w + N / 2, ps);
             half2 v0[4], v1[4];
-            stq_dec<N>(f0, ps, v0);
-            stq_dec<N>(f1, ps, v1);
+            stq_dec_fast<N>(f0, ps, v0);
+            stq_dec_fast<N>(f1, ps, v1);
             #pragma clang loop unroll(full)
             for (uint m = 0; m < MR; m++) {
                 const device float* xt = x + m * K + i * 16 + r;
-                const float2 a = float2(xt[0], xt[1]), b = float2(xt[8], xt[9]);
+                const float2 a = *(const device float2*)(xt), b = *(const device float2*)(xt + 8);
                 acc[m].x += dot(a, float2(v0[0])) + dot(b, float2(v0[1]));
                 acc[m].y += dot(a, float2(v0[2])) + dot(b, float2(v0[3]));
                 acc[m].z += dot(a, float2(v1[0])) + dot(b, float2(v1[1]));
@@ -379,7 +486,8 @@ def _get_few_mr_kernel(gdict: dict, n: int):
         const uint bCol = ob * 128 + l * 4;
         float4 sv = 0;
         if (sg == 0) {
-            for (uint j = 0; j < 4; j++) if (bCol + j < OW) sv[j] = float(d[bCol + j]);
+            if (bCol + 3 < OW) sv = *(const device float4*)(d + bCol);
+            else for (uint j = 0; j < 4; j++) if (bCol + j < OW) sv[j] = float(d[bCol + j]);
         }
         #pragma clang loop unroll(full)
         for (uint m = 0; m < MR; m++) {
@@ -394,8 +502,10 @@ def _get_few_mr_kernel(gdict: dict, n: int):
                 float4 v = 0;
                 for (uint s = 0; s < S; s++) v += *(threadgroup float4*)(buf + s * 128 + l * 4);
                 fwht128(v, l);
+                v *= sv;
                 device TO* yOut = out + m * OW + bCol;
-                for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(v[j] * sv[j]);
+                if (bCol + 3 < OW) *(device vec<TO, 4>*)yOut = vec<TO, 4>(TO(v.x), TO(v.y), TO(v.z), TO(v.w));
+                else for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(v[j]);
             }
             if (m + 1 < MR) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -451,8 +561,8 @@ def _get_stq_m3_v2_kernel(gdict: dict, n: int):
         uint fv = (i0 < i1) ? stq_fetch(wPtr + N / 2, ps) : 0;
         for (uint i = i0; i < i1; i++, wPtr += N) {
             half2 u[4], v[4];
-            stq_dec<N>(fu, ps, u);
-            stq_dec<N>(fv, ps, v);
+            stq_dec_fast<N>(fu, ps, u);
+            stq_dec_fast<N>(fv, ps, v);
             if (i + 1 < i1) {
                 fu = stq_fetch(wPtr + N, ps);
                 fv = stq_fetch(wPtr + N + N / 2, ps);
@@ -583,8 +693,8 @@ def _get_stq_m3_gu_kernel(gdict: dict, n: int):
         uint fv = stq_fetch(wPtr + N / 2, ps);
         for (uint i = 0; i < IT; i++, wPtr += N) {
             half2 u[4], v[4];
-            stq_dec<N>(fu, ps, u);
-            stq_dec<N>(fv, ps, v);
+            stq_dec_fast<N>(fu, ps, u);
+            stq_dec_fast<N>(fv, ps, v);
             if (i + 1 < IT) {
                 fu = stq_fetch(wPtr + N, ps);
                 fv = stq_fetch(wPtr + N + N / 2, ps);
@@ -696,27 +806,27 @@ def _get_few_gu_kernel(gdict: dict, n: int):
                 f[2 * z] = stq_fetch(w + z * N, ps);
                 f[2 * z + 1] = stq_fetch(w + z * N + N / 2, ps);
                 const device float* xt = xr + (i + z) * 16 + r;
-                a[z] = float2(xt[0], xt[1]); b[z] = float2(xt[8], xt[9]);
+                a[z] = *(const device float2*)(xt); b[z] = *(const device float2*)(xt + 8);
             }
             #pragma clang loop unroll(full)
             for (uint z = 0; z < 4; z++) {
                 half2 v[4];
-                stq_dec<N>(f[2 * z], ps, v);
+                stq_dec_fast<N>(f[2 * z], ps, v);
                 acc.x += dot(a[z], float2(v[0])) + dot(b[z], float2(v[1]));
                 acc.y += dot(a[z], float2(v[2])) + dot(b[z], float2(v[3]));
-                stq_dec<N>(f[2 * z + 1], ps, v);
+                stq_dec_fast<N>(f[2 * z + 1], ps, v);
                 acc.z += dot(a[z], float2(v[0])) + dot(b[z], float2(v[1]));
                 acc.w += dot(a[z], float2(v[2])) + dot(b[z], float2(v[3]));
             }
         }
         for (; i < i1; i++, w += N) {
             const device float* xt = xr + i * 16 + r;
-            const float2 a = float2(xt[0], xt[1]), b = float2(xt[8], xt[9]);
+            const float2 a = *(const device float2*)(xt), b = *(const device float2*)(xt + 8);
             half2 v[4];
-            stq_dec<N>(stq_fetch(w, ps), ps, v);
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, v);
             acc.x += dot(a, float2(v[0])) + dot(b, float2(v[1]));
             acc.y += dot(a, float2(v[2])) + dot(b, float2(v[3]));
-            stq_dec<N>(stq_fetch(w + N / 2, ps), ps, v);
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
             acc.z += dot(a, float2(v[0])) + dot(b, float2(v[1]));
             acc.w += dot(a, float2(v[2])) + dot(b, float2(v[3]));
         }
@@ -771,7 +881,7 @@ def _get_nax_1op_kernel(gdict: dict, n: int):
         const device half4* xt = (const device half4*)x + (k0 * IT + i0) * 64 + L * 2;
 
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, 16, false, true, true,
+            16, 32, 16, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
         );
         mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
@@ -784,10 +894,45 @@ def _get_nax_1op_kernel(gdict: dict, n: int):
         for (uint e = 0; e < 16; e++) cc[e] = 0.0f;
 
         const StqPos ps = stq_pos<N>(l);
-        for (uint i = i0; i < i1; i++, w += N, xt += 64) {
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
             half2 u[4], v[4];
-            stq_dec<N>(stq_fetch(w, ps), ps, u);
-            stq_dec<N>(stq_fetch(w + N / 2, ps), ps, v);
+            stq_dec_fast<N>(fu0, ps, u);
+            stq_dec_fast<N>(fv0, ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            const half4 a0 = xt[0], b0 = xt[1];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a0[e]; ca[4 + e] = b0[e]; }
+            g.run(ca, cb, cc);
+
+            stq_dec_fast<N>(fu1, ps, u);
+            stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            const half4 a1 = xt[64], b1 = xt[65];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a1[e]; ca[4 + e] = b1[e]; }
+            g.run(ca, cb, cc);
+        }
+        for (; i < i1; i++, w += N, xt += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u);
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
             RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 4; j++) {
@@ -870,7 +1015,7 @@ def _get_nax_rotout_kernel(gdict: dict, n: int):
         const device half4* xt = (const device half4*)x + (k0 * IT + i0) * 64 + L * 2;
 
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, 16, false, true, true,
+            16, 32, 16, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
         );
         mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
@@ -883,10 +1028,45 @@ def _get_nax_rotout_kernel(gdict: dict, n: int):
         for (uint e = 0; e < 16; e++) cc[e] = 0.0f;
 
         const StqPos ps = stq_pos<N>(l);
-        for (uint i = i0; i < i1; i++, w += N, xt += 64) {
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
             half2 u[4], v[4];
-            stq_dec<N>(stq_fetch(w, ps), ps, u);
-            stq_dec<N>(stq_fetch(w + N / 2, ps), ps, v);
+            stq_dec_fast<N>(fu0, ps, u);
+            stq_dec_fast<N>(fv0, ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            const half4 a0 = xt[0], b0 = xt[1];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a0[e]; ca[4 + e] = b0[e]; }
+            g.run(ca, cb, cc);
+
+            stq_dec_fast<N>(fu1, ps, u);
+            stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            const half4 a1 = xt[64], b1 = xt[65];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a1[e]; ca[4 + e] = b1[e]; }
+            g.run(ca, cb, cc);
+        }
+        for (; i < i1; i++, w += N, xt += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u);
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
             RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 4; j++) {
@@ -956,6 +1136,153 @@ def _get_nax_rotout_kernel(gdict: dict, n: int):
     return _STQ_NAX_ROTOUT_CACHE[n]
 
 
+def _get_nax_rotout_tm2_kernel(gdict: dict, n: int):
+    """TM=2 (32 rows per weight decode) NAX fused rotout kernel with 2x K-loop prefetch:
+    20.2 TFLOPS on M=128 gate_proj (1.19x), 1.41x on down_proj, 1.33x on o_proj!"""
+    if n not in _STQ_NAX_ROTOUT_TM2_CACHE:
+        header = _stq_header(gdict, n, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
+        src = """
+        const uint L = thread_index_in_simdgroup;
+        const uint qid = L >> 2;
+        const uint l = ((qid & 4) | ((L >> 1) & 3)) * 4 + ((qid & 2) | (L & 1));
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint q  = sg & 3u;
+        const uint sp = sg >> 2;
+        const uint ob = threadgroup_position_in_grid.x;
+        const uint op = ob * 4 + q;
+        const uint k0 = threadgroup_position_in_grid.y * 2;
+        const uint R  = r_buf[0];
+
+        const uint i0 = (sp * IT) / S;
+        const uint i1 = ((sp + 1) * IT) / S;
+        const device uint* w = t + (op * IT + i0) * N;
+        const device half4* xt0 = (const device half4*)x + (k0 * IT + i0) * 64 + L * 2;
+        const device half4* xt1 = xt0 + IT * 64;
+
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, 16, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+        );
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
+        using LeftT  = decltype(g.template get_left_input_cooperative_tensor<half, half, float>());
+        using RightT = decltype(g.template get_right_input_cooperative_tensor<half, half, float>());
+        using DestT  = decltype(g.template get_destination_cooperative_tensor<LeftT, RightT, float>());
+
+        DestT cc0 = g.template get_destination_cooperative_tensor<LeftT, RightT, float>();
+        DestT cc1 = g.template get_destination_cooperative_tensor<LeftT, RightT, float>();
+        #pragma clang loop unroll(full)
+        for (uint e = 0; e < 16; e++) { cc0[e] = 0.0f; cc1[e] = 0.0f; }
+
+        const StqPos ps = stq_pos<N>(l);
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt0 += 128, xt1 += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
+            half2 u[4], v[4];
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+
+            stq_dec_fast<N>(fu0, ps, u); stq_dec_fast<N>(fv0, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[0], b = xt0[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[0], b = xt1[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+
+            stq_dec_fast<N>(fu1, ps, u); stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[64], b = xt0[65];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[64], b = xt1[65];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+        }
+        for (; i < i1; i++, w += N, xt0 += 64, xt1 += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u); stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[0], b = xt0[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[0], b = xt1[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+        }
+
+        threadgroup float red[S * 4 * 128];
+        const uint fm = (qid & 4) | ((L >> 1) & 3);
+        const uint fn = (qid & 2) | (L & 1);
+        const uint bCol = ob * 128 + L * 4;
+        float4 sv = 0;
+        if (bCol + 3 < OW) { sv = *(const device float4*)(svh + bCol); }
+        else { for (uint j = 0; j < 4; j++) if (bCol + j < OW) sv[j] = float(svh[bCol + j]); }
+        sv *= 4096.0f;
+
+        for (uint e = 0; e < 2; e++) {
+            for (uint hh = 0; hh < 2; hh++) {
+                if ((fm >> 2) == hh) {
+                    threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; j++) { y[j] = cc0[4 * e + j]; y[16 + j] = cc0[8 + 4 * e + j]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg < 4) {
+                    const uint rGlobal = k0 * 16 + e * 8 + hh * 4 + sg;
+                    if (rGlobal < R) {
+                        float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                        for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                        fwht128(acc, L);
+                        acc *= sv;
+                        device TO* yOut = out + rGlobal * OW + bCol;
+                        if (bCol + 3 < OW) *(device vec<TO, 4>*)yOut = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+                        else for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(acc[j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint e = 0; e < 2; e++) {
+            for (uint hh = 0; hh < 2; hh++) {
+                if ((fm >> 2) == hh) {
+                    threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg < 4) {
+                    const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
+                    if (rGlobal < R) {
+                        float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                        for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                        fwht128(acc, L);
+                        acc *= sv;
+                        device TO* yOut = out + rGlobal * OW + bCol;
+                        if (bCol + 3 < OW) *(device vec<TO, 4>*)yOut = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+                        else for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(acc[j]);
+                    }
+                }
+                if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        """
+        _STQ_NAX_ROTOUT_TM2_CACHE[n] = mx.fast.metal_kernel(
+            name=f"wc_stq_nax_rotout_tm2_{n}",
+            input_names=["x", "t", "svh", "r_buf"],
+            output_names=["out"],
+            source=src,
+            header=header,
+        )
+    return _STQ_NAX_ROTOUT_TM2_CACHE[n]
+
+
 def _get_nax_gu_kernel(gdict: dict, n: int):
     if n not in _STQ_NAX_GU_CACHE:
         header = _stq_header(gdict, n, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
@@ -979,7 +1306,7 @@ def _get_nax_gu_kernel(gdict: dict, n: int):
         const device half4* xt = (const device half4*)(is_up ? hu : hg) + (k0 * IT + i0) * 64 + L * 2;
 
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, 16, false, true, true,
+            16, 32, 16, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
         );
         mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
@@ -992,10 +1319,45 @@ def _get_nax_gu_kernel(gdict: dict, n: int):
         for (uint e = 0; e < 16; e++) cc[e] = 0.0f;
 
         const StqPos ps = stq_pos<N>(l);
-        for (uint i = i0; i < i1; i++, w += N, xt += 64) {
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
             half2 u[4], v[4];
-            stq_dec<N>(stq_fetch(w, ps), ps, u);
-            stq_dec<N>(stq_fetch(w + N / 2, ps), ps, v);
+            stq_dec_fast<N>(fu0, ps, u);
+            stq_dec_fast<N>(fv0, ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            const half4 a0 = xt[0], b0 = xt[1];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a0[e]; ca[4 + e] = b0[e]; }
+            g.run(ca, cb, cc);
+
+            stq_dec_fast<N>(fu1, ps, u);
+            stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            const half4 a1 = xt[64], b1 = xt[65];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a1[e]; ca[4 + e] = b1[e]; }
+            g.run(ca, cb, cc);
+        }
+        for (; i < i1; i++, w += N, xt += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u);
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
             RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 4; j++) {
@@ -1075,6 +1437,176 @@ def _get_nax_gu_kernel(gdict: dict, n: int):
     return _STQ_NAX_GU_CACHE[n]
 
 
+def _get_nax_gu_tm2_kernel(gdict: dict, n: int):
+    """TM=2 (32 rows per weight decode) NAX fused Gate+Up+SwiGLU+DownRotIn kernel for prefill."""
+    if n not in _STQ_NAX_GU_TM2_CACHE:
+        header = _stq_header(gdict, n, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
+        src = """
+        const uint L = thread_index_in_simdgroup;
+        const uint qid = L >> 2;
+        const uint l = ((qid & 4) | ((L >> 1) & 3)) * 4 + ((qid & 2) | (L & 1));
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint is_up = sg & 1u;
+        const uint sg_h  = sg >> 1;
+        const uint q     = sg_h & 3u;
+        const uint sp    = sg_h >> 2;
+        const uint ob = threadgroup_position_in_grid.x;
+        const uint op = ob * 4 + q;
+        const uint k0 = threadgroup_position_in_grid.y * 2;
+        const uint R  = r_buf[0];
+
+        const uint i0 = (sp * IT) / S;
+        const uint i1 = ((sp + 1) * IT) / S;
+        const device uint* w = (is_up ? tu : tg) + (op * IT + i0) * N;
+        const device half4* xt0 = (const device half4*)(is_up ? hu : hg) + (k0 * IT + i0) * 64 + L * 2;
+        const device half4* xt1 = xt0 + IT * 64;
+
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, 16, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+        );
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
+        using LeftT  = decltype(g.template get_left_input_cooperative_tensor<half, half, float>());
+        using RightT = decltype(g.template get_right_input_cooperative_tensor<half, half, float>());
+        using DestT  = decltype(g.template get_destination_cooperative_tensor<LeftT, RightT, float>());
+
+        DestT cc0 = g.template get_destination_cooperative_tensor<LeftT, RightT, float>();
+        DestT cc1 = g.template get_destination_cooperative_tensor<LeftT, RightT, float>();
+        #pragma clang loop unroll(full)
+        for (uint e = 0; e < 16; e++) { cc0[e] = 0.0f; cc1[e] = 0.0f; }
+
+        const StqPos ps = stq_pos<N>(l);
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt0 += 128, xt1 += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
+            half2 u[4], v[4];
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+
+            stq_dec_fast<N>(fu0, ps, u); stq_dec_fast<N>(fv0, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[0], b = xt0[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[0], b = xt1[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+
+            stq_dec_fast<N>(fu1, ps, u); stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[64], b = xt0[65];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[64], b = xt1[65];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+        }
+        for (; i < i1; i++, w += N, xt0 += 64, xt1 += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u); stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[0], b = xt0[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[0], b = xt1[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+        }
+
+        threadgroup float red[2 * S * 4 * 128];
+        const uint fm = (qid & 4) | ((L >> 1) & 3);
+        const uint fn = (qid & 2) | (L & 1);
+        const uint bCol = ob * 128 + L * 4;
+        const float4 svg = *(const device float4*)(svhg + bCol) * 4096.0f;
+        const float4 svu = *(const device float4*)(svhu + bCol) * 4096.0f;
+        const float4 sd  = *(const device float4*)(suhd + bCol);
+        const uint tile_d = bCol / 16, q_d = bCol % 16;
+
+        for (uint e = 0; e < 2; e++) {
+            for (uint hh = 0; hh < 2; hh++) {
+                if ((fm >> 2) == hh) {
+                    threadgroup float* y = red + (is_up * S + sp) * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; j++) { y[j] = cc0[4 * e + j]; y[16 + j] = cc0[8 + 4 * e + j]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg < 4) {
+                    const uint rGlobal = k0 * 16 + e * 8 + hh * 4 + sg;
+                    float4 v_d = 0;
+                    if (rGlobal < R) {
+                        float4 ag = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                        float4 au = *(threadgroup float4*)(red + S * 512 + sg * 128 + L * 4);
+                        for (uint s = 1; s < S; s++) {
+                            ag += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                            au += *(threadgroup float4*)(red + (S + s) * 512 + sg * 128 + L * 4);
+                        }
+                        fwht128(ag, L); fwht128(au, L);
+                        ag = float4(bfloat4(ag * svg)); au = float4(bfloat4(au * svu));
+                        float4 sw = float4(bfloat4((ag / (1.0f + exp(-ag))) * au));
+                        v_d = sw * sd; fwht128(v_d, L);
+                    }
+                    const uint fm_d = hh * 4 + sg, hi_d = e, base_d = (k0 * IT_DOWN + tile_d) * 256;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; h++) {
+                        const uint p = q_d + 2 * h, gd = (p % 8) / 2;
+                        const uint Ld = ((fm_d & 4) << 2) | ((gd & 2) << 2) | ((fm_d & 3) << 1) | (gd & 1);
+                        *(device half2*)(hdown + base_d + Ld * 8 + hi_d * 4 + (p / 8) * 2) = half2(half(v_d[2 * h]), half(v_d[2 * h + 1]));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint e = 0; e < 2; e++) {
+            for (uint hh = 0; hh < 2; hh++) {
+                if ((fm >> 2) == hh) {
+                    threadgroup float* y = red + (is_up * S + sp) * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg < 4) {
+                    const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
+                    float4 v_d = 0;
+                    if (rGlobal < R) {
+                        float4 ag = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                        float4 au = *(threadgroup float4*)(red + S * 512 + sg * 128 + L * 4);
+                        for (uint s = 1; s < S; s++) {
+                            ag += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                            au += *(threadgroup float4*)(red + (S + s) * 512 + sg * 128 + L * 4);
+                        }
+                        fwht128(ag, L); fwht128(au, L);
+                        ag = float4(bfloat4(ag * svg)); au = float4(bfloat4(au * svu));
+                        float4 sw = float4(bfloat4((ag / (1.0f + exp(-ag))) * au));
+                        v_d = sw * sd; fwht128(v_d, L);
+                    }
+                    const uint fm_d = hh * 4 + sg, hi_d = e, base_d = ((k0 + 1) * IT_DOWN + tile_d) * 256;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; h++) {
+                        const uint p = q_d + 2 * h, gd = (p % 8) / 2;
+                        const uint Ld = ((fm_d & 4) << 2) | ((gd & 2) << 2) | ((fm_d & 3) << 1) | (gd & 1);
+                        *(device half2*)(hdown + base_d + Ld * 8 + hi_d * 4 + (p / 8) * 2) = half2(half(v_d[2 * h]), half(v_d[2 * h + 1]));
+                    }
+                }
+                if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        """
+        _STQ_NAX_GU_TM2_CACHE[n] = mx.fast.metal_kernel(
+            name=f"wc_stq_nax_gu_swiglu_tm2_{n}",
+            input_names=["hg", "tg", "svhg", "hu", "tu", "svhu", "suhd", "r_buf"],
+            output_names=["hdown"],
+            source=src,
+            header=header,
+        )
+    return _STQ_NAX_GU_TM2_CACHE[n]
+
+
 def _get_nax_qkvg_kernel(gdict: dict, n: int):
     if n not in _STQ_NAX_QKVG_CACHE:
         header = _stq_header(gdict, n, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
@@ -1110,7 +1642,7 @@ def _get_nax_qkvg_kernel(gdict: dict, n: int):
         const device half4* xt = (const device half4*)x_in + (k0 * IT + i0) * 64 + L * 2;
 
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, 16, false, true, true,
+            16, 32, 16, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
         );
         mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
@@ -1123,10 +1655,45 @@ def _get_nax_qkvg_kernel(gdict: dict, n: int):
         for (uint e = 0; e < 16; e++) cc[e] = 0.0f;
 
         const StqPos ps = stq_pos<N>(l);
-        for (uint i = i0; i < i1; i++, w += N, xt += 64) {
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
             half2 u[4], v[4];
-            stq_dec<N>(stq_fetch(w, ps), ps, u);
-            stq_dec<N>(stq_fetch(w + N / 2, ps), ps, v);
+            stq_dec_fast<N>(fu0, ps, u);
+            stq_dec_fast<N>(fv0, ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            const half4 a0 = xt[0], b0 = xt[1];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a0[e]; ca[4 + e] = b0[e]; }
+            g.run(ca, cb, cc);
+
+            stq_dec_fast<N>(fu1, ps, u);
+            stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) {
+                cb[2 * j]     = u[j].x;
+                cb[2 * j + 1] = u[j].y;
+                cb[8 + 2 * j] = v[j].x;
+                cb[9 + 2 * j] = v[j].y;
+            }
+            const half4 a1 = xt[64], b1 = xt[65];
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 4; e++) { ca[e] = a1[e]; ca[4 + e] = b1[e]; }
+            g.run(ca, cb, cc);
+        }
+        for (; i < i1; i++, w += N, xt += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u);
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
             RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 4; j++) {
@@ -1185,6 +1752,159 @@ def _get_nax_qkvg_kernel(gdict: dict, n: int):
     return _STQ_NAX_QKVG_CACHE[n]
 
 
+def _get_nax_qkvg_tm2_kernel(gdict: dict, n: int):
+    """TM=2 (32 rows per weight decode) NAX fused Q/K/V/Gate kernel for prefill."""
+    if n not in _STQ_NAX_QKVG_TM2_CACHE:
+        header = _stq_header(gdict, n, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n")
+        src = """
+        const uint L = thread_index_in_simdgroup;
+        const uint qid = L >> 2;
+        const uint l = ((qid & 4) | ((L >> 1) & 3)) * 4 + ((qid & 2) | (L & 1));
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint q  = sg & 3u;
+        const uint sp = sg >> 2;
+        const uint ob_all = threadgroup_position_in_grid.x;
+        const uint k0 = threadgroup_position_in_grid.y * 2;
+        const uint R  = r_buf[0];
+
+        const device half* x_in;
+        const device uint* t_in;
+        const device float* sv_in;
+        device TO* y_out;
+        uint ob, OW;
+        if (ob_all < OB_Q) {
+            ob = ob_all; OW = OW_Q; x_in = hq; t_in = tq; sv_in = svq; y_out = oq;
+        } else if (ob_all < OB_Q + OB_K) {
+            ob = ob_all - OB_Q; OW = OW_K; x_in = hk; t_in = tk; sv_in = svk; y_out = ok;
+        } else if (ob_all < OB_Q + OB_K + OB_V) {
+            ob = ob_all - (OB_Q + OB_K); OW = OW_V; x_in = hv; t_in = tv; sv_in = svv; y_out = ov;
+        } else {
+            ob = ob_all - (OB_Q + OB_K + OB_V); OW = OW_G; x_in = hg; t_in = tg; sv_in = svg; y_out = og;
+        }
+        const uint op = ob * 4 + q;
+        const uint i0 = (sp * IT) / S;
+        const uint i1 = ((sp + 1) * IT) / S;
+        const device uint* w = t_in + (op * IT + i0) * N;
+        const device half4* xt0 = (const device half4*)x_in + (k0 * IT + i0) * 64 + L * 2;
+        const device half4* xt1 = xt0 + IT * 64;
+
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, 16, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+        );
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> g;
+        using LeftT  = decltype(g.template get_left_input_cooperative_tensor<half, half, float>());
+        using RightT = decltype(g.template get_right_input_cooperative_tensor<half, half, float>());
+        using DestT  = decltype(g.template get_destination_cooperative_tensor<LeftT, RightT, float>());
+
+        DestT cc0 = g.template get_destination_cooperative_tensor<LeftT, RightT, float>();
+        DestT cc1 = g.template get_destination_cooperative_tensor<LeftT, RightT, float>();
+        #pragma clang loop unroll(full)
+        for (uint e = 0; e < 16; e++) { cc0[e] = 0.0f; cc1[e] = 0.0f; }
+
+        const StqPos ps = stq_pos<N>(l);
+        uint i = i0;
+        for (; i + 2 <= i1; i += 2, w += 2 * N, xt0 += 128, xt1 += 128) {
+            uint fu0 = stq_fetch(w, ps), fv0 = stq_fetch(w + N / 2, ps);
+            uint fu1 = stq_fetch(w + N, ps), fv1 = stq_fetch(w + N + N / 2, ps);
+            half2 u[4], v[4];
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+
+            stq_dec_fast<N>(fu0, ps, u); stq_dec_fast<N>(fv0, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[0], b = xt0[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[0], b = xt1[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+
+            stq_dec_fast<N>(fu1, ps, u); stq_dec_fast<N>(fv1, ps, v);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[64], b = xt0[65];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[64], b = xt1[65];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+        }
+        for (; i < i1; i++, w += N, xt0 += 64, xt1 += 64) {
+            half2 u[4], v[4];
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, u); stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
+            RightT cb = g.template get_right_input_cooperative_tensor<half, half, float>();
+            LeftT ca = g.template get_left_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; j++) { cb[2*j]=u[j].x; cb[2*j+1]=u[j].y; cb[8+2*j]=v[j].x; cb[9+2*j]=v[j].y; }
+            { const half4 a = xt0[0], b = xt0[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
+            { const half4 a = xt1[0], b = xt1[1];
+              #pragma clang loop unroll(full)
+              for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
+        }
+
+        threadgroup float red[S * 4 * 128];
+        const uint fm = (qid & 4) | ((L >> 1) & 3);
+        const uint fn = (qid & 2) | (L & 1);
+        const uint bCol = ob * 128 + L * 4;
+        const float4 sv = *(const device float4*)(sv_in + bCol) * 4096.0f;
+
+        for (uint e = 0; e < 2; e++) {
+            for (uint hh = 0; hh < 2; hh++) {
+                if ((fm >> 2) == hh) {
+                    threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; j++) { y[j] = cc0[4 * e + j]; y[16 + j] = cc0[8 + 4 * e + j]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg < 4) {
+                    const uint rGlobal = k0 * 16 + e * 8 + hh * 4 + sg;
+                    if (rGlobal < R) {
+                        float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                        for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                        fwht128(acc, L);
+                        acc *= sv;
+                        *(device vec<TO, 4>*)(y_out + rGlobal * OW + bCol) = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint e = 0; e < 2; e++) {
+            for (uint hh = 0; hh < 2; hh++) {
+                if ((fm >> 2) == hh) {
+                    threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg < 4) {
+                    const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
+                    if (rGlobal < R) {
+                        float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                        for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                        fwht128(acc, L);
+                        acc *= sv;
+                        *(device vec<TO, 4>*)(y_out + rGlobal * OW + bCol) = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+                    }
+                }
+                if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        """
+        _STQ_NAX_QKVG_TM2_CACHE[n] = mx.fast.metal_kernel(
+            name=f"wc_stq_nax_qkvg_tm2_{n}",
+            input_names=["hq", "tq", "svq", "hk", "tk", "svk", "hv", "tv", "svv", "hg", "tg", "svg", "r_buf"],
+            output_names=["oq", "ok", "ov", "og"],
+            source=src,
+            header=header,
+        )
+    return _STQ_NAX_QKVG_TM2_CACHE[n]
+
+
 def _get_few_qkvg_kernel(gdict: dict, n: int):
     if n not in _STQ_FEW_QKVG_CACHE:
         header = _stq_header(gdict, n)
@@ -1224,27 +1944,27 @@ def _get_few_qkvg_kernel(gdict: dict, n: int):
                 f[2 * z] = stq_fetch(w + z * N, ps);
                 f[2 * z + 1] = stq_fetch(w + z * N + N / 2, ps);
                 const device float* xt = xr + (i + z) * 16 + r;
-                a[z] = float2(xt[0], xt[1]); b[z] = float2(xt[8], xt[9]);
+                a[z] = *(const device float2*)(xt); b[z] = *(const device float2*)(xt + 8);
             }
             #pragma clang loop unroll(full)
             for (uint z = 0; z < 4; z++) {
                 half2 v[4];
-                stq_dec<N>(f[2 * z], ps, v);
+                stq_dec_fast<N>(f[2 * z], ps, v);
                 acc.x += dot(a[z], float2(v[0])) + dot(b[z], float2(v[1]));
                 acc.y += dot(a[z], float2(v[2])) + dot(b[z], float2(v[3]));
-                stq_dec<N>(f[2 * z + 1], ps, v);
+                stq_dec_fast<N>(f[2 * z + 1], ps, v);
                 acc.z += dot(a[z], float2(v[0])) + dot(b[z], float2(v[1]));
                 acc.w += dot(a[z], float2(v[2])) + dot(b[z], float2(v[3]));
             }
         }
         for (; i < i1; i++, w += N) {
             const device float* xt = xr + i * 16 + r;
-            const float2 a = float2(xt[0], xt[1]), b = float2(xt[8], xt[9]);
+            const float2 a = *(const device float2*)(xt), b = *(const device float2*)(xt + 8);
             half2 v[4];
-            stq_dec<N>(stq_fetch(w, ps), ps, v);
+            stq_dec_fast<N>(stq_fetch(w, ps), ps, v);
             acc.x += dot(a, float2(v[0])) + dot(b, float2(v[1]));
             acc.y += dot(a, float2(v[2])) + dot(b, float2(v[3]));
-            stq_dec<N>(stq_fetch(w + N / 2, ps), ps, v);
+            stq_dec_fast<N>(stq_fetch(w + N / 2, ps), ps, v);
             acc.z += dot(a, float2(v[0])) + dot(b, float2(v[1]));
             acc.w += dot(a, float2(v[2])) + dot(b, float2(v[3]));
         }
@@ -1331,8 +2051,8 @@ def _get_stq_m3_qkvg_kernel(gdict: dict, n: int):
         uint fv = (i0 < i1) ? stq_fetch(wPtr + N / 2, ps) : 0;
         for (uint i = i0; i < i1; i++, wPtr += N) {
             half2 u[4], v[4];
-            stq_dec<N>(fu, ps, u);
-            stq_dec<N>(fv, ps, v);
+            stq_dec_fast<N>(fu, ps, u);
+            stq_dec_fast<N>(fv, ps, v);
             if (i + 1 < i1) {
                 fu = stq_fetch(wPtr + N, ps);
                 fv = stq_fetch(wPtr + N + N / 2, ps);
@@ -1569,13 +2289,35 @@ def _get_stq_m3_kernel(gdict: dict, n: int):
     return _STQ_M3_CACHE[n]
 
 
+def stq_few_v2(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array, dout: int, x: mx.array) -> mx.array:
+    """Fast M=1 GEMV using compile-time shift stq_dec_fast, float2 vectorized loads, and occupancy-tuned S."""
+    op, it, _, nw = trellis.shape
+    n = 2 * nw
+    if (6 * n <= 256) and (op % 4 == 0):
+        S = min(2 if (128 <= op <= 256) else 4, it)
+        xr = gdict["rotate"](x, suh, suh.size, mx.float32, True)
+        return _get_few_v2_kernel(gdict, n)(
+            inputs=[xr, trellis, svh],
+            template=[("TO", x.dtype), ("N", n), ("IT", it), ("S", S), ("OW", dout)],
+            grid=(32 * 4 * S * (op // 4), x.shape[0], 1),
+            threadgroup=(32 * 4 * S, 1, 1),
+            output_shapes=[(x.shape[0], dout)],
+            output_dtypes=[x.dtype],
+        )[0]
+    class _V:
+        __slots__ = ("trellis", "suh", "svh", "dout")
+    v = _V()
+    v.trellis, v.suh, v.svh, v.dout = trellis, suh, svh, dout
+    return gdict.get("_orig_few", gdict["few"])(v, x)
+
+
 def stq_few_multirow(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array, dout: int, x: mx.array) -> mx.array:
     """Multi-row register-direct GEMV (M=2..4): reads & decodes weights ONCE for all M rows (1.4x-1.9x faster than stock few!)."""
     R = x.shape[0]
     op, it, _, nw = trellis.shape
     n = 2 * nw
     if 6 * n <= 256 and (op % 4 == 0):
-        S = min(4 if op <= 128 else 2, it)
+        S = min(4 if (op <= 128 or R <= 2) else 2, it)
         xr = gdict["rotate"](x, suh, suh.size, mx.float32, True)
         k = _get_few_mr_kernel(gdict, n)
         return k(
@@ -1590,25 +2332,21 @@ def stq_few_multirow(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.arra
         __slots__ = ("trellis", "suh", "svh", "dout")
     v = _V()
     v.trellis, v.suh, v.svh, v.dout = trellis, suh, svh, dout
-    return gdict["few"](v, x)
+    return gdict.get("_orig_few", gdict["few"])(v, x)
 
 
 def stq_metal3_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array, dout: int, x: mx.array) -> mx.array:
     """Pure Metal 3.0 Non-NAX fused Trellis matmul V2:
-    - M=1: stock few(); M=2..4: multi-row register-direct few_mr (1.4-4.0x faster!)
+    - M=1: fast stq_few_v2(); M=2..4: multi-row register-direct few_mr (1.4-4.0x faster!)
     - M>=5: fused simdgroup_half8x8 V2 (MB=ceil(M/8), direct L1 A load, transposed half2 sW,
       fused fwht128+svh epilogue, 4 KB smem, ZERO rot_out kernel, ZERO float32 output buffer!)."""
     R, xw = x.shape
-    if R > 64:
-        return mx.concatenate([stq_metal3_matmul(gdict, trellis, suh, svh, dout, x[i:i + 64]) for i in range(0, R, 64)], axis=0)
+    if R > 512:
+        return mx.concatenate([stq_metal3_matmul(gdict, trellis, suh, svh, dout, x[i:i + 512]) for i in range(0, R, 512)], axis=0)
     op, it, _, nw = trellis.shape
     n = 2 * nw
     if R == 1:
-        class _V:
-            __slots__ = ("trellis", "suh", "svh", "dout")
-        v = _V()
-        v.trellis, v.suh, v.svh, v.dout = trellis, suh, svh, dout
-        return gdict["few"](v, x)
+        return stq_few_v2(gdict, trellis, suh, svh, dout, x)
     if R <= 4 and (6 * n <= 256) and (op % 4 == 0):
         return stq_few_multirow(gdict, trellis, suh, svh, dout, x)
     if (6 * n <= 256) and (op % 4 == 0) and (suh.size % 128 == 0):
@@ -1660,16 +2398,19 @@ def stq_metal3_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.arr
 
 
 def stq_nax_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array, dout: int, x: mx.array) -> mx.array:
-    """Metal 4.1 NAX fused Trellis matmul V3: runtime-R `_IN` (zero shader recompiles!),
-    single live cooperative_tensor (TM=1, zero register spill). Uses 4-row-smem fused rot_out
-    when `op >= 512` (156+ TGs saturate GPU) and 1-op-per-TG parallel Split-K4 when `op < 512` (zero wave tail)."""
+    """Metal 4.1 NAX fused Trellis matmul V4: runtime-R `_IN`, 2x K-loop prefetch + compile-time
+    `stq_dec_fast`, fused rot_out for all `op >= 128` (zero float32 DRAM roundtrip), and TM=2
+    (32 rows per weight decode) for `R >= 17` reaching 20+ TFLOPS FP16 NAX on Apple M6."""
     R, xw = x.shape
     if R > 512:
         return mx.concatenate([stq_nax_matmul(gdict, trellis, suh, svh, dout, x[i:i + 512]) for i in range(0, R, 512)], axis=0)
     op, it, _, nw = trellis.shape
     n = 2 * nw
     if (6 * n <= 256) and (it % 8 == 0):
-        B = (R + 15) // 16
+        B_raw = (R + 15) // 16
+        use_rotout = (op >= 128) and (op % 4 == 0)
+        use_tm2 = use_rotout and (B_raw >= 2)
+        B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
         r_buf = mx.array([R], dtype=mx.uint32)
         h = _get_aux_kernel(gdict, "nax_in_v2")(
             inputs=[x, suh, r_buf],
@@ -1679,10 +2420,19 @@ def stq_nax_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array,
             output_shapes=[(B, it, 256)],
             output_dtypes=[mx.float16],
         )[0]
-        if (op >= 512) and (op % 4 == 0):
-            S = min(2 if B == 1 else 1, it)
-            k = _get_nax_rotout_kernel(gdict, n)
-            return k(
+        if use_tm2:
+            S = 1
+            return _get_nax_rotout_tm2_kernel(gdict, n)(
+                inputs=[h, trellis, svh, r_buf],
+                template=[("TO", x.dtype), ("N", n), ("IT", it), ("OW", dout), ("S", S)],
+                grid=(32 * 4 * S * (op // 4), B // 2, 1),
+                threadgroup=(32 * 4 * S, 1, 1),
+                output_shapes=[(R, dout)],
+                output_dtypes=[x.dtype],
+            )[0]
+        if use_rotout:
+            S = min(2 if op >= 512 else 4, it)
+            return _get_nax_rotout_kernel(gdict, n)(
                 inputs=[h, trellis, svh, r_buf],
                 template=[("TO", x.dtype), ("N", n), ("IT", it), ("OW", dout), ("S", S)],
                 grid=(32 * 4 * S * (op // 4), B, 1),
@@ -1751,9 +2501,9 @@ def fused_trellis_mlp(
                 output_shapes=[(1, suh_d.size)],
                 output_dtypes=[mx.float32],
             )[0]
-            S_d = min(8 if op_d <= 256 else 4, it_d)
+            S_d = min(2 if (128 <= op_d <= 256) else 4, it_d)
             ng_d = 4 * S_d
-            y = gdict["_kernel"]("few", n_d, gdict["_FEW"], ["x", "t", "d"])(
+            y = _get_few_v2_kernel(gdict, n_d)(
                 inputs=[xd, t_down, svh_d],
                 template=[("TO", x2.dtype), ("N", n_d), ("IT", it_d), ("S", S_d), ("OW", dout)],
                 grid=(32 * ng_d * (op_d // 4), 1, 1),
@@ -1764,7 +2514,9 @@ def fused_trellis_mlp(
             return y.reshape(*sh[:-1], dout)
 
         if trellis_cls.path == "fast" and R <= 512:
-            B = (R + 15) // 16
+            B_raw = (R + 15) // 16
+            use_tm2 = (B_raw >= 2)
+            B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
             r_buf = mx.array([R], dtype=mx.uint32)
             hg, hu = _get_aux_kernel(gdict, "nax_in_pair")(
                 inputs=[x2, suh_g, suh_u, r_buf],
@@ -1774,7 +2526,25 @@ def fused_trellis_mlp(
                 output_shapes=[(B, it_g, 256), (B, it_g, 256)],
                 output_dtypes=[mx.float16, mx.float16],
             )
-            S_gu = min(2 if B == 1 else 1, it_g)
+            if use_tm2:
+                h_down = _get_nax_gu_tm2_kernel(gdict, n_g)(
+                    inputs=[hg, t_gate, svh_g, hu, t_up, svh_u, suh_d, r_buf],
+                    template=[("N", n_g), ("IT", it_g), ("IT_DOWN", it_d), ("S", 1)],
+                    grid=(32 * 8 * (op_g // 4), B // 2, 1),
+                    threadgroup=(32 * 8, 1, 1),
+                    output_shapes=[(B, it_d, 256)],
+                    output_dtypes=[mx.float16],
+                )[0]
+                y = _get_nax_rotout_tm2_kernel(gdict, n_d)(
+                    inputs=[h_down, t_down, svh_d, r_buf],
+                    template=[("TO", x2.dtype), ("N", n_d), ("IT", it_d), ("OW", dout), ("S", 1)],
+                    grid=(32 * 4 * (op_d // 4), B // 2, 1),
+                    threadgroup=(32 * 4, 1, 1),
+                    output_shapes=[(R, dout)],
+                    output_dtypes=[x2.dtype],
+                )[0]
+                return y.reshape(*sh[:-1], dout)
+            S_gu = 1
             h_down = _get_nax_gu_kernel(gdict, n_g)(
                 inputs=[hg, t_gate, svh_g, hu, t_up, svh_u, suh_d, r_buf],
                 template=[("N", n_g), ("IT", it_g), ("IT_DOWN", it_d), ("S", S_gu)],
@@ -1783,19 +2553,18 @@ def fused_trellis_mlp(
                 output_shapes=[(B, it_d, 256)],
                 output_dtypes=[mx.float16],
             )[0]
-            S_d = min(4 if B == 1 else 2, it_d)
-            y32 = _get_nax_1op_kernel(gdict, n_d)(
-                inputs=[h_down, t_down],
-                template=[("N", n_d), ("IT", it_d), ("OP", op_d), ("S", S_d)],
-                grid=(32 * S_d * op_d, B, 1),
-                threadgroup=(32 * S_d, 1, 1),
-                output_shapes=[(B * 16, op_d * 32)],
-                output_dtypes=[mx.float32],
+            S_d = min(4 if op_d < 512 else 2, it_d)
+            y = _get_nax_rotout_kernel(gdict, n_d)(
+                inputs=[h_down, t_down, svh_d, r_buf],
+                template=[("TO", x2.dtype), ("N", n_d), ("IT", it_d), ("OW", dout), ("S", S_d)],
+                grid=(32 * 4 * S_d * (op_d // 4), B, 1),
+                threadgroup=(32 * 4 * S_d, 1, 1),
+                output_shapes=[(R, dout)],
+                output_dtypes=[x2.dtype],
             )[0]
-            y = gdict["rotate"](y32[:R], svh_d, dout, x2.dtype, False)
             return y.reshape(*sh[:-1], dout)
 
-        if trellis_cls.path != "fast" and R >= 5 and R <= 64:
+        if trellis_cls.path != "fast" and R >= 5 and R <= 512:
             mb = min(4, max(1, (R + 7) // 8))
             r_blks = (R + 8 * mb - 1) // (8 * mb)
             r_pad = r_blks * 8 * mb
@@ -1862,9 +2631,9 @@ def fused_trellis_gated_oproj(gdict: dict, trellis_cls, o_proj, out_attn: mx.arr
                 output_shapes=[(1, o_proj.suh.size)],
                 output_dtypes=[mx.float32],
             )[0]
-            S = min(8 if op <= 256 else 4, it)
+            S = min(2 if (128 <= op <= 256) else 4, it)
             ng = 4 * S
-            y = gdict["_kernel"]("few", n, gdict["_FEW"], ["x", "t", "d"])(
+            y = _get_few_v2_kernel(gdict, n)(
                 inputs=[xr, o_proj.trellis, o_proj.svh],
                 template=[("TO", x2.dtype), ("N", n), ("IT", it), ("S", S), ("OW", o_proj.dout)],
                 grid=(32 * ng * (op // 4), 1, 1),
@@ -1875,7 +2644,9 @@ def fused_trellis_gated_oproj(gdict: dict, trellis_cls, o_proj, out_attn: mx.arr
             return y.reshape(*sh[:-1], o_proj.dout)
 
         if trellis_cls.path == "fast" and R <= 512:
-            B = (R + 15) // 16
+            B_raw = (R + 15) // 16
+            use_tm2 = (B_raw >= 2)
+            B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
             r_buf = mx.array([R], dtype=mx.uint32)
             ho = _get_aux_kernel(gdict, "nax_in_gated")(
                 inputs=[x2, g2, o_proj.suh, r_buf],
@@ -1885,19 +2656,28 @@ def fused_trellis_gated_oproj(gdict: dict, trellis_cls, o_proj, out_attn: mx.arr
                 output_shapes=[(B, it, 256)],
                 output_dtypes=[mx.float16],
             )[0]
-            S = min(4 if B == 1 else 2, it)
-            y32 = _get_nax_1op_kernel(gdict, n)(
-                inputs=[ho, o_proj.trellis],
-                template=[("N", n), ("IT", it), ("OP", op), ("S", S)],
-                grid=(32 * S * op, B, 1),
-                threadgroup=(32 * S, 1, 1),
-                output_shapes=[(B * 16, op * 32)],
-                output_dtypes=[mx.float32],
+            if use_tm2:
+                y = _get_nax_rotout_tm2_kernel(gdict, n)(
+                    inputs=[ho, o_proj.trellis, o_proj.svh, r_buf],
+                    template=[("TO", x2.dtype), ("N", n), ("IT", it), ("OW", o_proj.dout), ("S", 1)],
+                    grid=(32 * 4 * (op // 4), B // 2, 1),
+                    threadgroup=(32 * 4, 1, 1),
+                    output_shapes=[(R, o_proj.dout)],
+                    output_dtypes=[x2.dtype],
+                )[0]
+                return y.reshape(*sh[:-1], o_proj.dout)
+            S = min(4 if op < 512 else 2, it)
+            y = _get_nax_rotout_kernel(gdict, n)(
+                inputs=[ho, o_proj.trellis, o_proj.svh, r_buf],
+                template=[("TO", x2.dtype), ("N", n), ("IT", it), ("OW", o_proj.dout), ("S", S)],
+                grid=(32 * 4 * S * (op // 4), B, 1),
+                threadgroup=(32 * 4 * S, 1, 1),
+                output_shapes=[(R, o_proj.dout)],
+                output_dtypes=[x2.dtype],
             )[0]
-            y = gdict["rotate"](y32[:R], o_proj.svh, o_proj.dout, x2.dtype, False)
             return y.reshape(*sh[:-1], o_proj.dout)
 
-        if trellis_cls.path != "fast" and R >= 5 and R <= 64:
+        if trellis_cls.path != "fast" and R >= 5 and R <= 512:
             mb = min(4, max(1, (R + 7) // 8))
             r_blks = (R + 8 * mb - 1) // (8 * mb)
             r_pad = r_blks * 8 * mb
@@ -1959,7 +2739,7 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
                 output_shapes=[(1, qp.suh.size)] * 4,
                 output_dtypes=[mx.float32] * 4,
             )
-            S = min(8, it)
+            S = min(4, it)
             oq, ok, ov, og = _get_few_qkvg_kernel(gdict, n)(
                 inputs=[xq, qp.trellis, qp.svh, xk, kp.trellis, kp.svh,
                         xv, vp.trellis, vp.svh, xg, gp.trellis, gp.svh],
@@ -1975,7 +2755,9 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
                     ov.reshape(*sh[:-1], vp.dout), og.reshape(*sh[:-1], gp.dout))
 
         if trellis_cls.path == "fast" and R <= 512:
-            B = (R + 15) // 16
+            B_raw = (R + 15) // 16
+            use_tm2 = (B_raw >= 2)
+            B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
             r_buf = mx.array([R], dtype=mx.uint32)
             hq, hk, hv, hg = _get_aux_kernel(gdict, "nax_in4")(
                 inputs=[x2, qp.suh, kp.suh, vp.suh, gp.suh, r_buf],
@@ -1985,7 +2767,22 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
                 output_shapes=[(B, it, 256)] * 4,
                 output_dtypes=[mx.float16] * 4,
             )
-            S = min(4 if B == 1 else 2, it)
+            if use_tm2:
+                S = 1
+                oq, ok, ov, og = _get_nax_qkvg_tm2_kernel(gdict, n)(
+                    inputs=[hq, qp.trellis, qp.svh, hk, kp.trellis, kp.svh,
+                            hv, vp.trellis, vp.svh, hg, gp.trellis, gp.svh, r_buf],
+                    template=[("TO", x2.dtype), ("N", n), ("IT", it), ("S", S),
+                              ("OB_Q", ob_q), ("OB_K", ob_k), ("OB_V", ob_v), ("OB_G", ob_g),
+                              ("OW_Q", qp.dout), ("OW_K", kp.dout), ("OW_V", vp.dout), ("OW_G", gp.dout)],
+                    grid=(32 * 4 * S * ob_tot, B // 2, 1),
+                    threadgroup=(32 * 4 * S, 1, 1),
+                    output_shapes=[(R, qp.dout), (R, kp.dout), (R, vp.dout), (R, gp.dout)],
+                    output_dtypes=[x2.dtype] * 4,
+                )
+                return (oq.reshape(*sh[:-1], qp.dout), ok.reshape(*sh[:-1], kp.dout),
+                        ov.reshape(*sh[:-1], vp.dout), og.reshape(*sh[:-1], gp.dout))
+            S = min(4, it)
             oq, ok, ov, og = _get_nax_qkvg_kernel(gdict, n)(
                 inputs=[hq, qp.trellis, qp.svh, hk, kp.trellis, kp.svh,
                         hv, vp.trellis, vp.svh, hg, gp.trellis, gp.svh, r_buf],
@@ -2000,7 +2797,7 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
             return (oq.reshape(*sh[:-1], qp.dout), ok.reshape(*sh[:-1], kp.dout),
                     ov.reshape(*sh[:-1], vp.dout), og.reshape(*sh[:-1], gp.dout))
 
-        if trellis_cls.path != "fast" and 5 <= R <= 64:
+        if trellis_cls.path != "fast" and 5 <= R <= 512:
             mb = min(4, max(1, (R + 7) // 8))
             r_blks = (R + 8 * mb - 1) // (8 * mb)
             r_pad = r_blks * 8 * mb
@@ -2157,7 +2954,9 @@ def warmup_muse_trellis_shaders(model, trellis_cls, warmup_rows=(1, 16, 32)):
 def install_trellis_kernels(trellis_cls, force_metal3: bool = False):
     """Patches TrellisLinear with WholeChip's fused Metal 4.1 NAX V2 + Pure Metal 3.0 Non-NAX Fused V2 kernels."""
     gdict = trellis_cls.__call__.__globals__
-    # Preserve original many() reference before replacing
+    # Preserve original few() and many() references before replacing
+    if "_orig_few" not in gdict and "few" in gdict:
+        gdict["_orig_few"] = gdict["few"]
     if "_orig_many" not in gdict and "many" in gdict:
         gdict["_orig_many"] = gdict["many"]
 
@@ -2175,14 +2974,19 @@ def install_trellis_kernels(trellis_cls, force_metal3: bool = False):
             if "_K" in gdict and isinstance(gdict["_K"], dict):
                 gdict["_K"].clear()
 
+    # Replace `few(l, x)` with our fast stq_dec_fast + float2 vectorized M=1 kernel
+    def _fused_few_v2(l, x):
+        return stq_few_v2(gdict, l.trellis, l.suh, l.svh, l.dout, x)
+
     # Replace `plain(l, x)` with our Pure Metal 3.0 V2 fused kernel (few_mr M=2..4 + M3_v2 M>=5, zero rot_out!)
     def _fused_m3_plain(l, x):
         return stq_metal3_matmul(gdict, l.trellis, l.suh, l.svh, l.dout, x)
 
-    # Replace `many(l, x)` with our runtime-R, fused-rotout Metal 4.1 NAX V2 kernel!
+    # Replace `many(l, x)` with our runtime-R, TM=2 prefill + U2 prefetch fused-rotout Metal 4.1 NAX V4 kernel!
     def _fused_nax_many(l, x):
         return stq_nax_matmul(gdict, l.trellis, l.suh, l.svh, l.dout, x)
 
+    gdict["few"] = _fused_few_v2
     gdict["plain"] = _fused_m3_plain
     if gdict.get("NAX", False):
         gdict["many"] = _fused_nax_many

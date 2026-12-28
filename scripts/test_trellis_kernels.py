@@ -125,7 +125,7 @@ def main():
     checks = 0
 
     # 1 & 2. Single-slab matmul: Metal 3.0 Non-NAX & Metal 4.1 NAX vs stock plain()
-    for M in (1, 2, 4, 8, 16, 32):
+    for M in (1, 2, 4, 8, 16, 24, 32, 35, 64):
         x = mx.random.normal((M, 6656), dtype=mx.bfloat16)
         y_ref = plain_ref(gate, x)
         y_m3 = tk.stq_metal3_matmul(gdict, gate.trellis, gate.suh, gate.svh, gate.dout, x)
@@ -148,7 +148,7 @@ def main():
     for path in paths:
         cls.path = path
         cls.few_rows = 1
-        for M in (1, 4, 16):
+        for M in (1, 4, 16, 35):
             x3 = mx.random.normal((1, M, 6656), dtype=mx.bfloat16)
 
             # Fused MLP vs reference
