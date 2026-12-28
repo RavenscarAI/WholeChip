@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import "SMEMatrixOps.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
