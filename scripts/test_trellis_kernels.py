@@ -427,7 +427,20 @@ def main():
         for j in range(16):
             assert bool(mask_l[i][j]) == (j in anc), f"Tree mask mismatch at ({i},{j})"
     checks += 1
-    print(f"[PASS] Commit 3 serving primitives (_FastRotatingKVCache, GDConv-Res, merged Q3/Q4, Q3 GEMV+Argmax, Calibrated DynTree16)")
+
+    # 9g. 1-Pass Static Wide Tree-16 selector exact top-k child selection & mask invariants
+    spec_s = mgc._get_tree16_spec()
+    st_nodes_mx = sel_t.select_static_tree16_async(7, h_t, l_unc, tree_spec=spec_s)
+    mx.eval(st_nodes_mx)
+    st_nodes = [int(x) for x in st_nodes_mx.tolist()]
+    assert st_nodes[0] == 7
+    root_ch = spec_s["children"][0]
+    assert [st_nodes[c] for c in root_ch[:3]] == [10, 20, 30], f"StaticTree16 root top-3 mismatch: {[st_nodes[c] for c in root_ch]}"
+    for u, chs in enumerate(spec_s["children"]):
+        toks = [st_nodes[c] for c in chs]
+        assert len(toks) == len(set(toks)), f"Duplicate sibling tokens at parent {u}: {toks}"
+    checks += 1
+    print(f"[PASS] Commit 3 serving primitives (_FastRotatingKVCache, GDConv-Res, merged Q3/Q4, Q3 GEMV+Argmax, Static+Dyn Tree16)")
 
     print(f"\nALL {checks}/{checks} trellis_kernels.py parity checks PASSED on L{L} ({mx.device_info().get('architecture', 'unknown')})!")
 

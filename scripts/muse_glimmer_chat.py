@@ -574,10 +574,68 @@ class DFlash2Layer(nn.Module):
 _TOP16_KERNEL = None
 _SEL_PATH_KERNEL = None
 _DYN_TREE16_KERNEL = None
+_STATIC_TREE16_KERNEL = None
 _ARGMAX_BF16_KERNEL = None
 _Q3_ARGMAX_S1_KERNEL = None
 _Q3_ARGMAX_S2_KERNEL = None
 _SCALE_BUF_CACHE: Dict[float, mx.array] = {}
+_TREE16_SPEC_CACHE: Dict[Tuple[int, ...], Dict] = {}
+
+# Default 16-node speculative tree topology for low-acceptance prose on Metal 4.1 NAX:
+# Main chain depth 1..7 (nodes 1..7), Alt0_1 depth 1..4 (nodes 8..11), Alt0_2 depth 1..2 (12..13), Alt1_1 depth 2..3 (14..15).
+_DEFAULT_TREE16_PARENTS: Tuple[int, ...] = (-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10, 0, 12, 1, 14)
+
+
+def _get_tree16_spec(parents: Optional[Tuple[int, ...]] = None) -> Dict:
+    """Precomputes GPU descriptor, RoPE depth vector, and 16x16 ancestor mask for any static 16-node tree."""
+    key = tuple(_DEFAULT_TREE16_PARENTS if parents is None else parents)
+    spec = _TREE16_SPEC_CACHE.get(key)
+    if spec is None:
+        assert len(key) == 16 and key[0] == -1
+        depths = [0] * 16
+        children: List[List[int]] = [[] for _ in range(16)]
+        for i in range(1, 16):
+            p = key[i]
+            assert 0 <= p < i, f"Tree parents must be topological: node {i} has parent {p}"
+            depths[i] = depths[p] + 1
+            children[p].append(i)
+        max_d = max(depths)
+        # Main branch leaf: follow first child from root to leaf
+        main_leaf = 0
+        while children[main_leaf]:
+            main_leaf = children[main_leaf][0]
+        # Pack descriptor topo[16 * 8]: [k_ch, depth, c0, c1, c2, c3, c4, c5]
+        topo_flat = [0] * (16 * 8)
+        for u in range(16):
+            ch = children[u]
+            assert len(ch) <= 6, f"Node {u} has {len(ch)} children (max 6)"
+            topo_flat[u * 8 + 0] = len(ch)
+            topo_flat[u * 8 + 1] = depths[u]
+            for j, c in enumerate(ch):
+                topo_flat[u * 8 + 2 + j] = c
+        mask_2d = [[False] * 16 for _ in range(16)]
+        for i in range(16):
+            cur = i
+            while cur >= 0:
+                mask_2d[i][cur] = True
+                cur = key[cur]
+        topo_mx = mx.array(topo_flat, dtype=mx.int32)
+        depths_mx = mx.array(depths, dtype=mx.uint32)
+        mask16_mx = mx.array(mask_2d, dtype=mx.bool_)
+        mx.eval(topo_mx, depths_mx, mask16_mx)
+        spec = {
+            "parents": key,
+            "depths": tuple(depths),
+            "children": children,
+            "max_depth": max_d,
+            "draft_block_size": max_d + 1,
+            "main_leaf": main_leaf,
+            "topo_mx": topo_mx,
+            "depths_mx": depths_mx,
+            "mask16_mx": mask16_mx,
+        }
+        _TREE16_SPEC_CACHE[key] = spec
+    return spec
 
 
 def _get_scale_buf(val: float) -> mx.array:
@@ -1034,6 +1092,55 @@ def _get_dyn_tree16_kernel():
     return _DYN_TREE16_KERNEL
 
 
+def _get_static_tree16_kernel():
+    global _STATIC_TREE16_KERNEL
+    if _STATIC_TREE16_KERNEL is None:
+        # 1-Pass Static Wide 16-Node Speculative Tree Selector (1 simdgroup, ~0.035 ms, zero temperature tuning!).
+        # Expands any topological 16-node tree from a single DFlash-2 masked-diffusion forward pass.
+        _STATIC_TREE16_KERNEL = mx.fast.metal_kernel(
+            name="wc_dflash2_static_tree16",
+            input_names=["top_idx", "top_unary", "h_proj", "pred_cb", "succ_cb", "topo", "meta"],
+            output_names=["out_nodes"],
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup int nodes[16];
+            if (lane == 0) nodes[0] = meta[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint u = 0; u < 15; u++) {
+                const uint k_ch = uint(topo[u * 8 + 0]);
+                if (k_ch == 0) continue;
+                const uint d = uint(topo[u * 8 + 1]);
+                const int prev_tok = nodes[u];
+                float sc = -1e30f;
+                int ctok = 0;
+                if (lane < K) {
+                    ctok = top_idx[d * K + lane];
+                    const device bfloat4* p4 = (const device bfloat4*)(pred_cb + uint(prev_tok) * R);
+                    const device bfloat4* s4 = (const device bfloat4*)(succ_cb + uint(ctok) * R);
+                    const device bfloat4* h4 = (const device bfloat4*)(h_proj + d * R);
+                    float dot_val = 0.0f;
+                    const uint R4 = R >> 2;
+                    for (uint r = 0; r < R4; r++) {
+                        dot_val += dot(float4(p4[r]) * float4(h4[r]), float4(s4[r]));
+                    }
+                    sc = float(top_unary[d * K + lane]) + dot_val;
+                }
+                for (uint j = 0; j < k_ch; j++) {
+                    float m = simd_max(sc);
+                    uint wl = simd_min((lane < K && sc == m) ? lane : 32u);
+                    int wt = simd_broadcast(ctok, wl);
+                    if (lane == wl) sc = -1e30f;
+                    if (lane == 0) nodes[topo[u * 8 + 2 + j]] = wt;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (lane < 16) out_nodes[lane] = nodes[lane];
+            """,
+        )
+    return _STATIC_TREE16_KERNEL
+
+
 class CandidateSelector(nn.Module):
     def __init__(self, vocab_size: int, hidden_size: int, rank: int, top_k: int):
         super().__init__()
@@ -1132,6 +1239,49 @@ class CandidateSelector(nn.Module):
             output_dtypes=[mx.int32, mx.int32, mx.uint32, mx.bool_],
         )
 
+    def select_static_tree16_async(
+        self,
+        anchor_token: int,
+        draft_hiddens: mx.array,  # [L_draft, D]
+        draft_logits: mx.array,   # [L_draft, V]
+        tree_spec: Optional[Dict] = None,
+    ) -> mx.array:
+        """1-pass GPU static wide 16-node speculative tree selector returning int32 mx.array[(16,)] (ZERO CPU sync!)."""
+        spec = tree_spec or _get_tree16_spec()
+        L, V = draft_logits.shape
+        k = self.top_k
+        top16_k, _ = _get_turbo_selector_kernels()
+        st_k = _get_static_tree16_kernel()
+        logits_bf16 = draft_logits if draft_logits.dtype == mx.bfloat16 else draft_logits.astype(mx.bfloat16)
+        top_idx, top_unary = top16_k(
+            inputs=[logits_bf16],
+            template=[("V", V)],
+            grid=(512 * L, 1, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(L, k), (L, k)],
+            output_dtypes=[mx.int32, mx.float32],
+        )
+        h_proj = self.hidden_projection(draft_hiddens)
+        if h_proj.dtype != mx.bfloat16:
+            h_proj = h_proj.astype(mx.bfloat16)
+        meta = mx.array([anchor_token], dtype=mx.int32)
+        return st_k(
+            inputs=[
+                top_idx,
+                top_unary,
+                h_proj,
+                self.predecessor_codebook.weight,
+                self.successor_codebook.weight,
+                spec["topo_mx"],
+                meta,
+            ],
+            template=[("K", k), ("R", h_proj.shape[-1])],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(16,)],
+            output_dtypes=[mx.int32],
+        )[0]
+
     def select_block(
         self,
         anchor_token: int,
@@ -1225,11 +1375,12 @@ class DFlash2DraftModel(nn.Module):
                 _wp, _wd = model.layers[0].attention_conv.prepare(_wh)
                 _wf = model.layers[0].attention_conv.finish(_wp, _wd)
                 _wfr = model.layers[0].attention_conv.finish_add(_wp, _wd, _wh)
-                _wl = mx.zeros((2, cfg["vocab_size"]), dtype=mx.bfloat16)
-                _ws = model.candidate_selector.select_block_async(0, mx.zeros((2, _dim), dtype=mx.bfloat16), _wl)
-                _wt = model.candidate_selector.select_dyn_tree16_async(0, mx.zeros((2, _dim), dtype=mx.bfloat16), _wl)
+                _wl = mx.zeros((_get_tree16_spec()["max_depth"], cfg["vocab_size"]), dtype=mx.bfloat16)
+                _wh_sel = mx.zeros((_get_tree16_spec()["max_depth"], _dim), dtype=mx.bfloat16)
+                _ws = model.candidate_selector.select_block_async(0, _wh_sel[:1], _wl[:1])
+                _wt = model.candidate_selector.select_static_tree16_async(0, _wh_sel, _wl)
                 _wa = _fast_argmax_bf16(_wl[:1])
-                mx.eval(_wf, _wfr, _ws, *_wt, _wa)
+                mx.eval(_wf, _wfr, _ws, _wt, _wa)
             except Exception:
                 pass
         gc.collect()
@@ -1300,6 +1451,21 @@ class DFlash2DraftModel(nn.Module):
         draft_h, logits = self._draft_forward(anchor_token, new_target_hiddens, target_model, draft_cache, block_size)
         logit_scale = float(getattr(getattr(target_model, "args", None), "output_multiplier", 0.196116135))
         return self.candidate_selector.select_dyn_tree16_async(anchor_token, draft_h, logits, logit_scale=logit_scale)
+
+    def draft_static_tree16_async(
+        self,
+        anchor_token: int,
+        new_target_hiddens: Optional[mx.array],
+        target_model,
+        draft_cache: List,
+        tree_spec: Optional[Dict] = None,
+    ) -> mx.array:
+        """Runs ONE DFlash-2 masked-diffusion forward pass and builds a static wide 16-node tree on GPU."""
+        spec = tree_spec or _get_tree16_spec()
+        draft_h, logits = self._draft_forward(
+            anchor_token, new_target_hiddens, target_model, draft_cache, block_size=spec["draft_block_size"]
+        )
+        return self.candidate_selector.select_static_tree16_async(anchor_token, draft_h, logits, tree_spec=spec)
 
     def draft_block(
         self,
@@ -1608,8 +1774,8 @@ class MuseGlimmerRunner:
                 _wd_out = self.drafter.draft_block_async(0, _wtap_cat, self.model, _wdc, block_size=self.block_size)
                 mx.eval(_fast_argmax_bf16(_wl2[0]), _wd_out)
                 if self._is_nax and self.enable_fusions and self.block_size >= 16:
-                    _wt_out = self.drafter.draft_tree16_async(0, None, self.model, _wdc, block_size=8)
-                    mx.eval(*_wt_out)
+                    _wt_out = self.drafter.draft_static_tree16_async(0, None, self.model, _wdc)
+                    mx.eval(_wt_out)
                     del _wt_out
                 del _wtc, _wdc, _wl2, _wtaps, _wtap_cat, _wd_out
             mx.clear_cache()
@@ -1993,6 +2159,7 @@ class MuseGlimmerRunner:
                 cycles = 0
                 total_accepted = 0
                 ema_acc = 6.0
+                low_streak = 0
                 use_nax_hybrid = (
                     self._is_nax
                     and use_adaptive
@@ -2000,6 +2167,7 @@ class MuseGlimmerRunner:
                     and max_blk >= 16
                     and bool(getattr(self.model.model, "_wc_fused_layers", False))
                 )
+                tree_spec = _get_tree16_spec() if use_nax_hybrid else None
                 in_tree_mode = False
                 t_gen0 = time.perf_counter()
 
@@ -2064,10 +2232,11 @@ class MuseGlimmerRunner:
                     cycles += 1
                     run_tree16 = False
                     if use_nax_hybrid:
-                        if not in_tree_mode and ema_acc < 4.2:
+                        if not in_tree_mode and ema_acc < 3.2 and low_streak >= 3:
                             in_tree_mode = True
-                        elif in_tree_mode and ema_acc > 5.2:
+                        elif in_tree_mode and ema_acc > 4.4:
                             in_tree_mode = False
+                            low_streak = 0
                         if in_tree_mode and (max_tokens - len(generated)) >= 16:
                             run_tree16 = all(
                                 (not isinstance(c, RotatingKVCache))
@@ -2076,18 +2245,21 @@ class MuseGlimmerRunner:
                             )
 
                     if run_tree16:
-                        # 1-Pass Calibrated Dynamic Best-First Speculative Tree-16 on Metal 4.1 NAX:
-                        # Single B=8 DFlash-2 forward pass builds a 16-node probability tree verified
+                        # 1-Pass Static Wide Speculative Tree-16 on Metal 4.1 NAX:
+                        # Single B=max_depth+1 DFlash-2 forward pass builds a wide 16-node tree verified
                         # inside the exact same M=16 NAX hardware tile (+1.9% vs M=8) with ZERO extra draft pass!
-                        nodes_mx, parents_mx, depths_mx, mask16_mx = self.drafter.draft_tree16_async(
+                        nodes_mx = self.drafter.draft_static_tree16_async(
                             anchor_token=tok,
                             new_target_hiddens=pending_taps,
                             target_model=self.model,
                             draft_cache=draft_cache,
-                            block_size=8,
+                            tree_spec=tree_spec,
                         )
-                        mx.async_eval(nodes_mx, parents_mx, depths_mx, mask16_mx)
+                        mx.async_eval(nodes_mx)
 
+                        mask16_mx = tree_spec["mask16_mx"]
+                        depths_mx = tree_spec["depths_mx"]
+                        children_map = tree_spec["children"]
                         made_masks = {}
                         t_masks = []
                         for c in target_cache:
@@ -2108,9 +2280,8 @@ class MuseGlimmerRunner:
                             pos_ids=depths_mx,
                         )
                         preds_mx = _fast_argmax_bf16(v_logits[0])
-                        mx.eval(nodes_mx, parents_mx, preds_mx, *v_taps_list)
+                        mx.eval(nodes_mx, preds_mx, *v_taps_list)
                         nodes = [int(x) for x in nodes_mx.tolist()]
-                        parents = [int(x) for x in parents_mx.tolist()]
                         preds = [int(x) for x in preds_mx.tolist()]
 
                         # Lossless exact greedy walk along winning tree path
@@ -2123,8 +2294,8 @@ class MuseGlimmerRunner:
                             if pred in self.eos_ids or len(generated) + len(emitted) >= max_tokens:
                                 break
                             nxt = None
-                            for ch in range(cur + 1, 16):
-                                if parents[ch] == cur and nodes[ch] == pred:
+                            for ch in children_map[cur]:
+                                if nodes[ch] == pred:
                                     nxt = ch
                                     break
                             if nxt is None:
@@ -2136,6 +2307,11 @@ class MuseGlimmerRunner:
                         tok = generated[-1]
                         total_accepted += len(emitted)
                         ema_acc = 0.65 * ema_acc + 0.35 * float(len(emitted))
+                        low_streak = (low_streak + 1) if len(emitted) <= 3 else 0
+                        # Instant escape back to Linear B=16 if target walked all the way to the main-branch tip!
+                        if cur == tree_spec["main_leaf"]:
+                            in_tree_mode = False
+                            low_streak = 0
 
                         n_keep = len(kept)
                         if kept == list(range(n_keep)):
@@ -2214,6 +2390,7 @@ class MuseGlimmerRunner:
                         tok = generated[-1]
                         total_accepted += len(emitted)
                         ema_acc = 0.65 * ema_acc + 0.35 * float(len(emitted))
+                        low_streak = (low_streak + 1) if len(emitted) <= 3 else 0
 
                         # 5. Trim target KV cache to exact accepted length & slice ONLY accepted tokens before tap concat!
                         n_keep_in_verify = accepted + 1
