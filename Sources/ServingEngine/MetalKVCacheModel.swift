@@ -24,9 +24,10 @@ import Reference
 /// - **Fused `Wo + ResidualAdd + PartialSS` and `W2 + ResidualAdd + PartialSS`** in-place on `bufX`.
 /// - **Fused `LMHead + Block-Argmax`** (when `!returnLogits`), eliminating full-vocab `bufLogits`
 ///   DRAM write/read traffic.
-/// - **Specialized `M = 2..9` pure-register `half4`-FMA GEMMs** (`RegM4`/`RegM6`/`RegM9`) with
-///   fused `LMHead + Block-Argmax`, `M = 10..16` Metal 4.1 NAX `matmul2d` (`relaxed=false`,
-///   dynamic `.slice()`, `N_tile=32`) with Metal 3.0 fallbacks, and Split-K2 `M = 1` FP16 GEMV.
+/// - **Metal 4.1 NAX `matmul2d` across ALL `M = 2..16`** (`TM=8` for `M=2..8`, `TM=16` for `M=9..16`,
+///   `relaxed=false`, dynamic `.slice()`, native `N_tile=32`, 2-sg/4-sg L1 X-reuse, Split-K4 `Wo`/`W2`,
+///   and 4-sg 128-row/TG fused `LMHead + Block-Argmax`), with exact `half4`-FMA `RegM4/M6/M9` &
+///   `simdgroup_half8x8` Metal 3.0 fallbacks and Split-K2 `M = 1` FP16 GEMV.
 public final class MetalKVCacheModel: @unchecked Sendable {
     public let config: LMModelConfig
     public let maxSeq: Int
@@ -372,6 +373,24 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 6)
                 // 4 rows/sg, 4 sg/TG = 16 rows/TG -> 192 TGs for 3*1024
                 enc.dispatchThreadgroups(MTLSize(width: (3 * d + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            } else if useNAX, let pNAX = (n <= 8 ? pQKVNAX8 : pQKVNAX16) {
+                let tileM = n <= 8 ? 8 : 16
+                enc.setComputePipelineState(pNAX)
+                var mOff = 0
+                while mOff < n {
+                    let chunk = min(tileM, n - mOff)
+                    var p = (UInt32(chunk), UInt32(d), UInt32(d), eps, curSSParts, ssStride)
+                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
+                    enc.setBuffer(lb.wQKV, offset: 0, index: 1)
+                    enc.setBuffer(bufQ, offset: mOff * d * 2, index: 2)
+                    enc.setBuffer(lb.kCache, offset: (startPos + mOff) * d * 2, index: 3)
+                    enc.setBuffer(lb.vCache, offset: (startPos + mOff) * d * 2, index: 4)
+                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 5)
+                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 6)
+                    // 2 sg/TG x 32 rows = 64 rows/TG (2x L1 X reuse + shared sInvRms!)
+                    enc.dispatchThreadgroups(MTLSize(width: (3 * d + 63) / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                    mOff += chunk
+                }
             } else if n <= 9 {
                 var p = (UInt32(n), UInt32(d), UInt32(d), eps, curSSParts, ssStride)
                 enc.setComputePipelineState(n <= 4 ? pQKVRegM4 : (n <= 6 ? pQKVRegM6 : pQKVRegM9))
@@ -383,22 +402,6 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBuffer(bufPartialSS, offset: 0, index: 5)
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: (3 * d + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            } else if useNAX, let pNAX = pQKVNAX16 {
-                enc.setComputePipelineState(pNAX)
-                var mOff = 0
-                while mOff < n {
-                    let chunk = min(16, n - mOff)
-                    var p = (UInt32(chunk), UInt32(d), UInt32(d), eps, curSSParts, ssStride)
-                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
-                    enc.setBuffer(lb.wQKV, offset: 0, index: 1)
-                    enc.setBuffer(bufQ, offset: mOff * d * 2, index: 2)
-                    enc.setBuffer(lb.kCache, offset: (startPos + mOff) * d * 2, index: 3)
-                    enc.setBuffer(lb.vCache, offset: (startPos + mOff) * d * 2, index: 4)
-                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 5)
-                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: (3 * d) / 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    mOff += chunk
-                }
             } else {
                 enc.setComputePipelineState(pQKVGemmM3)
                 var mOff = 0
@@ -442,6 +445,26 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 curSSParts = UInt32(numTGs)
+            } else if useNAX,
+                      let pNAX = (d >= 256 ? (n <= 8 ? pGemmResNAXSK4_8 : pGemmResNAXSK4_16) : (n <= 8 ? pGemmResNAX8 : pGemmResNAX16))
+            {
+                let useSK4 = (d >= 256)
+                let tileM = n <= 8 ? 8 : 16
+                let numTGs = (d + 31) / 32
+                enc.setComputePipelineState(pNAX)
+                var mOff = 0
+                while mOff < n {
+                    let chunk = min(tileM, n - mOff)
+                    var p = (UInt32(chunk), UInt32(d), UInt32(d), ssStride)
+                    enc.setBuffer(bufAttnOut, offset: mOff * d * 2, index: 0)
+                    enc.setBuffer(lb.wo, offset: 0, index: 1)
+                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 2)
+                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 3)
+                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: useSK4 ? 128 : 32, height: 1, depth: 1))
+                    mOff += chunk
+                }
+                curSSParts = UInt32(numTGs)
             } else if n <= 9 {
                 let numTGs = (d + 7) / 8
                 var p = (UInt32(n), UInt32(d), UInt32(d), ssStride)
@@ -452,25 +475,6 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBuffer(bufPartialSS, offset: 0, index: 3)
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                curSSParts = UInt32(numTGs)
-            } else if useNAX,
-                      let pNAX = (d >= 256 ? pGemmResNAXSK4_16 : pGemmResNAX16)
-            {
-                let useSK4 = (d >= 256)
-                let numTGs = (d + 31) / 32
-                enc.setComputePipelineState(pNAX)
-                var mOff = 0
-                while mOff < n {
-                    let chunk = min(16, n - mOff)
-                    var p = (UInt32(chunk), UInt32(d), UInt32(d), ssStride)
-                    enc.setBuffer(bufAttnOut, offset: mOff * d * 2, index: 0)
-                    enc.setBuffer(lb.wo, offset: 0, index: 1)
-                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 2)
-                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 3)
-                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
-                    enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: useSK4 ? 128 : 32, height: 1, depth: 1))
-                    mOff += chunk
-                }
                 curSSParts = UInt32(numTGs)
             } else {
                 let numTGs = (d + 63) / 64
@@ -501,6 +505,23 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBuffer(bufPartialSS, offset: 0, index: 4)
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 5)
                 enc.dispatchThreadgroups(MTLSize(width: (h + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            } else if useNAX, let pNAX = (n <= 8 ? pGateUpSwiGLUNAX8 : pGateUpSwiGLUNAX16) {
+                let tileM = n <= 8 ? 8 : 16
+                enc.setComputePipelineState(pNAX)
+                var mOff = 0
+                while mOff < n {
+                    let chunk = min(tileM, n - mOff)
+                    var p = (UInt32(chunk), UInt32(h), UInt32(d), eps, curSSParts, ssStride)
+                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
+                    enc.setBuffer(lb.w1, offset: 0, index: 1)
+                    enc.setBuffer(lb.w3, offset: 0, index: 2)
+                    enc.setBuffer(bufGate, offset: mOff * h * 2, index: 3)
+                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 4)
+                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 5)
+                    // 2 sg/TG x 32 rows = 64 hidden rows/TG (2x L1 X reuse + shared sInvRms!)
+                    enc.dispatchThreadgroups(MTLSize(width: (h + 63) / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                    mOff += chunk
+                }
             } else if n <= 9 {
                 var p = (UInt32(n), UInt32(h), UInt32(d), eps, curSSParts, ssStride)
                 enc.setComputePipelineState(n <= 4 ? pGateUpSwiGLURegM4 : (n <= 6 ? pGateUpSwiGLURegM6 : pGateUpSwiGLURegM9))
@@ -511,21 +532,6 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBuffer(bufPartialSS, offset: 0, index: 4)
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 5)
                 enc.dispatchThreadgroups(MTLSize(width: (h + 3) / 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            } else if useNAX, let pNAX = pGateUpSwiGLUNAX16 {
-                enc.setComputePipelineState(pNAX)
-                var mOff = 0
-                while mOff < n {
-                    let chunk = min(16, n - mOff)
-                    var p = (UInt32(chunk), UInt32(h), UInt32(d), eps, curSSParts, ssStride)
-                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
-                    enc.setBuffer(lb.w1, offset: 0, index: 1)
-                    enc.setBuffer(lb.w3, offset: 0, index: 2)
-                    enc.setBuffer(bufGate, offset: mOff * h * 2, index: 3)
-                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 4)
-                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 5)
-                    enc.dispatchThreadgroups(MTLSize(width: (h + 31) / 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    mOff += chunk
-                }
             } else {
                 enc.setComputePipelineState(pGateUpSwiGLUGemmM3)
                 var mOff = 0
@@ -556,6 +562,26 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 curSSParts = UInt32(numTGs)
+            } else if useNAX,
+                      let pNAX = (h >= 256 && h % 64 == 0 ? (n <= 8 ? pGemmResNAXSK4_8 : pGemmResNAXSK4_16) : (n <= 8 ? pGemmResNAX8 : pGemmResNAX16))
+            {
+                let useSK4 = (h >= 256 && h % 64 == 0)
+                let tileM = n <= 8 ? 8 : 16
+                let numTGs = (d + 31) / 32
+                enc.setComputePipelineState(pNAX)
+                var mOff = 0
+                while mOff < n {
+                    let chunk = min(tileM, n - mOff)
+                    var p = (UInt32(chunk), UInt32(d), UInt32(h), ssStride)
+                    enc.setBuffer(bufGate, offset: mOff * h * 2, index: 0)
+                    enc.setBuffer(lb.w2, offset: 0, index: 1)
+                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 2)
+                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 3)
+                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: useSK4 ? 128 : 32, height: 1, depth: 1))
+                    mOff += chunk
+                }
+                curSSParts = UInt32(numTGs)
             } else if n <= 9 {
                 let numTGs = (d + 7) / 8
                 var p = (UInt32(n), UInt32(d), UInt32(h), ssStride)
@@ -566,25 +592,6 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.setBuffer(bufPartialSS, offset: 0, index: 3)
                 enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                curSSParts = UInt32(numTGs)
-            } else if useNAX,
-                      let pNAX = (h >= 256 && h % 64 == 0 ? pGemmResNAXSK4_16 : pGemmResNAX16)
-            {
-                let useSK4 = (h >= 256 && h % 64 == 0)
-                let numTGs = (d + 31) / 32
-                enc.setComputePipelineState(pNAX)
-                var mOff = 0
-                while mOff < n {
-                    let chunk = min(16, n - mOff)
-                    var p = (UInt32(chunk), UInt32(d), UInt32(h), ssStride)
-                    enc.setBuffer(bufGate, offset: mOff * h * 2, index: 0)
-                    enc.setBuffer(lb.w2, offset: 0, index: 1)
-                    enc.setBuffer(bufX, offset: mOff * d * 2, index: 2)
-                    enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 3)
-                    enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
-                    enc.dispatchThreadgroups(MTLSize(width: numTGs, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: useSK4 ? 128 : 32, height: 1, depth: 1))
-                    mOff += chunk
-                }
                 curSSParts = UInt32(numTGs)
             } else {
                 let numTGs = (d + 63) / 64
@@ -628,8 +635,34 @@ public final class MetalKVCacheModel: @unchecked Sendable {
             enc.setBytes(&s2, length: MemoryLayout.size(ofValue: s2), index: 3)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             fusedArgmaxDone = true
+        } else if n > 1 && !returnLogits && useNAX, let pNAX = (n <= 8 ? pLMHeadNAXArgmax8 : pLMHeadNAXArgmax16) {
+            // 4 sg/TG x 32 rows = 128 rows/TG -> 250 TGs for V=32000 (4x L1 X reuse, 1-pass Stage-2!)
+            let tileM = n <= 8 ? 8 : 16
+            let numParts = (v + 127) / 128
+            enc.setComputePipelineState(pNAX)
+            var mOff = 0
+            while mOff < n {
+                let chunk = min(tileM, n - mOff)
+                var p = (UInt32(chunk), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
+                enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
+                enc.setBuffer(wLMHead, offset: 0, index: 1)
+                enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 2)
+                enc.setBuffer(bufArgmaxPartVal, offset: mOff * numParts * 4, index: 3)
+                enc.setBuffer(bufArgmaxPartIdx, offset: mOff * numParts * 4, index: 4)
+                enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 5)
+                enc.dispatchThreadgroups(MTLSize(width: numParts, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                mOff += chunk
+            }
+            var s2 = (UInt32(n), UInt32(numParts))
+            enc.setComputePipelineState(pArgmaxStage2)
+            enc.setBuffer(bufArgmaxPartVal, offset: 0, index: 0)
+            enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 1)
+            enc.setBuffer(bufArgmaxOut, offset: 0, index: 2)
+            enc.setBytes(&s2, length: MemoryLayout.size(ofValue: s2), index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            fusedArgmaxDone = true
         } else if n > 1 && n <= 9 && !returnLogits {
-            // Fused Reg LMHead + Block-Argmax (2 rows/sg x 4 sg = 8 rows/TG -> zero 576 KB bufLogits traffic!)
+            // Fused Reg LMHead + Block-Argmax (Metal 3.0 path on M1-M4 Macs)
             let numParts = (v + 7) / 8
             var p = (UInt32(n), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
             enc.setComputePipelineState(n <= 4 ? pLMHeadRegArgmaxM4 : (n <= 6 ? pLMHeadRegArgmaxM6 : pLMHeadRegArgmaxM9))
@@ -649,30 +682,6 @@ public final class MetalKVCacheModel: @unchecked Sendable {
             enc.setBytes(&s2, length: MemoryLayout.size(ofValue: s2), index: 3)
             enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             fusedArgmaxDone = true
-        } else if n > 9 && !returnLogits && useNAX, let pNAX = pLMHeadNAXArgmax16 {
-            let numParts = (v + 31) / 32
-            enc.setComputePipelineState(pNAX)
-            var mOff = 0
-            while mOff < n {
-                let chunk = min(16, n - mOff)
-                var p = (UInt32(chunk), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
-                enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
-                enc.setBuffer(wLMHead, offset: 0, index: 1)
-                enc.setBuffer(bufPartialSS, offset: mOff * maxSSParts * 4, index: 2)
-                enc.setBuffer(bufArgmaxPartVal, offset: mOff * numParts * 4, index: 3)
-                enc.setBuffer(bufArgmaxPartIdx, offset: mOff * numParts * 4, index: 4)
-                enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: numParts, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                mOff += chunk
-            }
-            var s2 = (UInt32(n), UInt32(numParts))
-            enc.setComputePipelineState(pArgmaxStage2)
-            enc.setBuffer(bufArgmaxPartVal, offset: 0, index: 0)
-            enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 1)
-            enc.setBuffer(bufArgmaxOut, offset: 0, index: 2)
-            enc.setBytes(&s2, length: MemoryLayout.size(ofValue: s2), index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            fusedArgmaxDone = true
         } else if n == 1 {
             var p = (UInt32(1), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
             enc.setComputePipelineState(pLMHeadGemv)
@@ -682,20 +691,12 @@ public final class MetalKVCacheModel: @unchecked Sendable {
             enc.setBuffer(bufPartialSS, offset: 0, index: 3)
             enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
             enc.dispatchThreadgroups(MTLSize(width: (v + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-        } else if n <= 9 {
-            var p = (UInt32(n), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
-            enc.setComputePipelineState(n <= 4 ? pLMHeadRegM4 : (n <= 6 ? pLMHeadRegM6 : pLMHeadRegM9))
-            enc.setBuffer(bufX, offset: 0, index: 0)
-            enc.setBuffer(wLMHead, offset: 0, index: 1)
-            enc.setBuffer(bufLogits, offset: 0, index: 2)
-            enc.setBuffer(bufPartialSS, offset: 0, index: 3)
-            enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (v + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-        } else if useNAX, let pNAX = pLMHeadNAX16 {
+        } else if useNAX, let pNAX = (n <= 8 ? pLMHeadNAX8 : pLMHeadNAX16) {
+            let tileM = n <= 8 ? 8 : 16
             enc.setComputePipelineState(pNAX)
             var mOff = 0
             while mOff < n {
-                let chunk = min(16, n - mOff)
+                let chunk = min(tileM, n - mOff)
                 var p = (UInt32(chunk), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
                 enc.setBuffer(bufX, offset: mOff * d * 2, index: 0)
                 enc.setBuffer(wLMHead, offset: 0, index: 1)
@@ -705,6 +706,15 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 enc.dispatchThreadgroups(MTLSize(width: (v + 31) / 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                 mOff += chunk
             }
+        } else if n <= 9 {
+            var p = (UInt32(n), UInt32(v), UInt32(d), eps, curSSParts, ssStride)
+            enc.setComputePipelineState(n <= 4 ? pLMHeadRegM4 : (n <= 6 ? pLMHeadRegM6 : pLMHeadRegM9))
+            enc.setBuffer(bufX, offset: 0, index: 0)
+            enc.setBuffer(wLMHead, offset: 0, index: 1)
+            enc.setBuffer(bufLogits, offset: 0, index: 2)
+            enc.setBuffer(bufPartialSS, offset: 0, index: 3)
+            enc.setBytes(&p, length: MemoryLayout.size(ofValue: p), index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (v + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else {
             enc.setComputePipelineState(pLMHeadGemmM3)
             var mOff = 0
@@ -2175,20 +2185,33 @@ public final class MetalKVCacheModel: @unchecked Sendable {
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Fused QKV projection: 1 sg/TG x 32 rows (native M6 NAX width, relaxed=false, dynamic slice!)
+    inline void load_inv_rms_tg(
+        device const float* partialSS, uint M, uint ssParts, uint ssStride, uint K, float eps,
+        uint sgId, uint sgCount, uint lane, threadgroup float* sInvRms
+    ) {
+        for (uint m = sgId; m < M; m += sgCount) {
+            device const float* row = partialSS + m * ssStride;
+            float s = 0.0f;
+            for (uint i = lane; i < ssParts; i += 32) s += row[i];
+            float tot = simd_sum(s);
+            if (lane == 0) sInvRms[m] = rsqrt(tot / float(K) + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Fused QKV projection: 2 sg/TG x 32 rows = 64 rows/TG (2x L1 X reuse, shared sInvRms, relaxed=false, dynamic slice!)
     template<int TM>
     inline void kv_qkv_nax_impl(
         device half* X, device half* WQKV,
         device half* outQ, device half* outK, device half* outV,
         device const float* partialSS,
-        constant Dim3RMS& p, uint tgId, uint lane,
+        constant Dim3RMS& p, uint tgId, uint sgId, uint lane,
         threadgroup float* sInvRms
     ) {
         int M = int(p.M), D = int(p.N), K = int(p.K);
-        int nBase = int(tgId) * 32;
+        load_inv_rms_tg(partialSS, p.M, p.ssParts, p.ssStride, p.K, p.eps, sgId, 2, lane, sInvRms);
+        int nBase = int(tgId * 2 + sgId) * 32;
         if (nBase >= 3 * D) return;
-
-        load_inv_rms(partialSS, p.M, p.ssParts, p.ssStride, p.K, p.eps, lane, sInvRms);
 
         auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
         auto B = tensor<device half, dextents<int32_t, 2>, tensor_inline>(WQKV, dextents<int32_t, 2>(K, 3 * D));
@@ -2319,19 +2342,18 @@ public final class MetalKVCacheModel: @unchecked Sendable {
         }
     }
 
-    // Fused W1 + W3 + invRms + SwiGLU: 1 sg/TG x 32 hidden rows (native M6 NAX width, relaxed=false, dynamic slice!)
+    // Fused W1 + W3 + invRms + SwiGLU: 2 sg/TG x 32 = 64 hidden rows/TG (2x L1 X reuse, shared sInvRms, relaxed=false!)
     template<int TM>
     inline void kv_gate_up_swiglu_nax_impl(
         device half* X, device half* W1, device half* W3, device half* Y,
         device const float* partialSS,
-        constant Dim3RMS& p, uint tgId, uint lane,
+        constant Dim3RMS& p, uint tgId, uint sgId, uint lane,
         threadgroup float* sInvRms
     ) {
         int M = int(p.M), N = int(p.N), K = int(p.K);
-        int nBase = int(tgId) * 32;
+        load_inv_rms_tg(partialSS, p.M, p.ssParts, p.ssStride, p.K, p.eps, sgId, 2, lane, sInvRms);
+        int nBase = int(tgId * 2 + sgId) * 32;
         if (nBase >= N) return;
-
-        load_inv_rms(partialSS, p.M, p.ssParts, p.ssStride, p.K, p.eps, lane, sInvRms);
 
         auto A  = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
         auto B1 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(W1, dextents<int32_t, 2>(K, N));
@@ -2396,38 +2418,40 @@ public final class MetalKVCacheModel: @unchecked Sendable {
         }
     }
 
-    // Fused LM Head NAX + Block-Argmax: 1 sg/TG x 32 rows, relaxed=false, dynamic slice!
+    // Fused LM Head NAX + Block-Argmax: 4 sg/TG x 32 = 128 rows/TG (4x L1 X reuse, 250 partials -> 1-pass Stage-2!)
     template<int TM>
     inline void kv_lmhead_nax_argmax_impl(
         device half* X, device half* W, device const float* partialSS,
         device float* partVal, device uint* partIdx,
-        constant Dim3RMS& p, uint tgId, uint lane,
-        threadgroup float* sInvRms, threadgroup half* sOut
+        constant Dim3RMS& p, uint tgId, uint sgId, uint lane,
+        threadgroup float* sInvRms, threadgroup half* sOut,
+        threadgroup float* sgV, threadgroup uint* sgI
     ) {
         int M = int(p.M), N = int(p.N), K = int(p.K);
-        uint numParts = (p.N + 31u) >> 5;
-        int nBase = int(tgId) * 32;
-        if (nBase >= N) return;
+        uint numParts = (p.N + 127u) >> 7;
+        load_inv_rms_tg(partialSS, p.M, p.ssParts, p.ssStride, p.K, p.eps, sgId, 4, lane, sInvRms);
 
-        load_inv_rms(partialSS, p.M, p.ssParts, p.ssStride, p.K, p.eps, lane, sInvRms);
+        int nBase = int(tgId * 4 + sgId) * 32;
+        threadgroup half* myOut = sOut + int(sgId) * (TM * 32);
+        if (nBase < N) {
+            auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+            auto B = tensor<device half, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(K, N));
+            constexpr auto desc = matmul2d_descriptor(TM, 32, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<desc, execution_simdgroup> op;
+            auto mA = A.slice(0, 0);
+            auto mB = B.slice(0, nBase);
+            auto c = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA)>, remove_addrspace_t<decltype(mB)>, float>();
+            op.run(mA, mB, c);
 
-        auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
-        auto B = tensor<device half, dextents<int32_t, 2>, tensor_inline>(W, dextents<int32_t, 2>(K, N));
-        constexpr auto desc = matmul2d_descriptor(TM, 32, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
-        matmul2d<desc, execution_simdgroup> op;
-        auto mA = A.slice(0, 0);
-        auto mB = B.slice(0, nBase);
-        auto c = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA)>, remove_addrspace_t<decltype(mB)>, float>();
-        op.run(mA, mB, c);
-
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < c.get_capacity(); ++i) {
-            if (c.is_valid_element(i)) {
-                auto idx = c.get_multidimensional_index(i);
-                int nL = int(idx[0]);
-                int mL = int(idx[1]);
-                if (mL < M) {
-                    sOut[mL * 32 + nL] = half(c[i] * sInvRms[mL]);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < c.get_capacity(); ++i) {
+                if (c.is_valid_element(i)) {
+                    auto idx = c.get_multidimensional_index(i);
+                    int nL = int(idx[0]);
+                    int mL = int(idx[1]);
+                    if (mL < M) {
+                        myOut[mL * 32 + nL] = half(c[i] * sInvRms[mL]);
+                    }
                 }
             }
         }
@@ -2436,7 +2460,7 @@ public final class MetalKVCacheModel: @unchecked Sendable {
         int nG = nBase + int(lane);
         bool validCol = (nG < N);
         for (int m = 0; m < M; m++) {
-            float v = validCol ? float(sOut[m * 32 + int(lane)]) : -1e30f;
+            float v = validCol ? float(myOut[m * 32 + int(lane)]) : -1e30f;
             uint idx = validCol ? uint(nG) : 0xFFFFFFFFu;
             #pragma unroll
             for (uint off = 16; off > 0; off >>= 1) {
@@ -2445,19 +2469,33 @@ public final class MetalKVCacheModel: @unchecked Sendable {
                 if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
             }
             if (lane == 0) {
-                partVal[uint(m) * numParts + tgId] = v;
-                partIdx[uint(m) * numParts + tgId] = idx;
+                sgV[m * 4 + int(sgId)] = v;
+                sgI[m * 4 + int(sgId)] = idx;
             }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgId == 0 && int(lane) < M) {
+            int m = int(lane);
+            float bv = sgV[m * 4];
+            uint bi = sgI[m * 4];
+            #pragma unroll
+            for (int s = 1; s < 4; s++) {
+                float ov = sgV[m * 4 + s];
+                uint oi = sgI[m * 4 + s];
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            partVal[uint(m) * numParts + tgId] = bv;
+            partIdx[uint(m) * numParts + tgId] = bi;
         }
     }
 
-    kernel void kv_qkv_nax_m8_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device half* Q [[buffer(2)]], device half* K [[buffer(3)]], device half* V [[buffer(4)]], device const float* ss [[buffer(5)]], constant Dim3RMS& p [[buffer(6)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    kernel void kv_qkv_nax_m8_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device half* Q [[buffer(2)]], device half* K [[buffer(3)]], device half* V [[buffer(4)]], device const float* ss [[buffer(5)]], constant Dim3RMS& p [[buffer(6)]], uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[8];
-        kv_qkv_nax_impl<8>(X, W, Q, K, V, ss, p, tgId, lane, sInvRms);
+        kv_qkv_nax_impl<8>(X, W, Q, K, V, ss, p, tgId, sgId, lane, sInvRms);
     }
-    kernel void kv_qkv_nax_m16_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device half* Q [[buffer(2)]], device half* K [[buffer(3)]], device half* V [[buffer(4)]], device const float* ss [[buffer(5)]], constant Dim3RMS& p [[buffer(6)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    kernel void kv_qkv_nax_m16_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device half* Q [[buffer(2)]], device half* K [[buffer(3)]], device half* V [[buffer(4)]], device const float* ss [[buffer(5)]], constant Dim3RMS& p [[buffer(6)]], uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[16];
-        kv_qkv_nax_impl<16>(X, W, Q, K, V, ss, p, tgId, lane, sInvRms);
+        kv_qkv_nax_impl<16>(X, W, Q, K, V, ss, p, tgId, sgId, lane, sInvRms);
     }
     kernel void kv_gemm_res_nax_m8_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device half* Y [[buffer(2)]], device float* ss [[buffer(3)]], constant Dim3SS& p [[buffer(4)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sOut[8 * 32];
@@ -2475,13 +2513,13 @@ public final class MetalKVCacheModel: @unchecked Sendable {
         threadgroup float red[4 * 16 * 32];
         kv_gemm_res_nax_sk4_impl<16>(X, W, Y, ss, p, tgId, sgId, lane, red);
     }
-    kernel void kv_gate_up_swiglu_nax_m8_f16(device half* X [[buffer(0)]], device half* W1 [[buffer(1)]], device half* W3 [[buffer(2)]], device half* Y [[buffer(3)]], device const float* ss [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    kernel void kv_gate_up_swiglu_nax_m8_f16(device half* X [[buffer(0)]], device half* W1 [[buffer(1)]], device half* W3 [[buffer(2)]], device half* Y [[buffer(3)]], device const float* ss [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[8];
-        kv_gate_up_swiglu_nax_impl<8>(X, W1, W3, Y, ss, p, tgId, lane, sInvRms);
+        kv_gate_up_swiglu_nax_impl<8>(X, W1, W3, Y, ss, p, tgId, sgId, lane, sInvRms);
     }
-    kernel void kv_gate_up_swiglu_nax_m16_f16(device half* X [[buffer(0)]], device half* W1 [[buffer(1)]], device half* W3 [[buffer(2)]], device half* Y [[buffer(3)]], device const float* ss [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    kernel void kv_gate_up_swiglu_nax_m16_f16(device half* X [[buffer(0)]], device half* W1 [[buffer(1)]], device half* W3 [[buffer(2)]], device half* Y [[buffer(3)]], device const float* ss [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[16];
-        kv_gate_up_swiglu_nax_impl<16>(X, W1, W3, Y, ss, p, tgId, lane, sInvRms);
+        kv_gate_up_swiglu_nax_impl<16>(X, W1, W3, Y, ss, p, tgId, sgId, lane, sInvRms);
     }
     kernel void kv_lmhead_nax_m8_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device half* Y [[buffer(2)]], device const float* ss [[buffer(3)]], constant Dim3RMS& p [[buffer(4)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[8];
@@ -2491,15 +2529,19 @@ public final class MetalKVCacheModel: @unchecked Sendable {
         threadgroup float sInvRms[16];
         kv_lmhead_nax_impl<16>(X, W, Y, ss, p, tgId, lane, sInvRms);
     }
-    kernel void kv_lmhead_nax_argmax_m8_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device const float* ss [[buffer(2)]], device float* pv [[buffer(3)]], device uint* pi [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    kernel void kv_lmhead_nax_argmax_m8_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device const float* ss [[buffer(2)]], device float* pv [[buffer(3)]], device uint* pi [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[8];
-        threadgroup half sOut[8 * 32];
-        kv_lmhead_nax_argmax_impl<8>(X, W, ss, pv, pi, p, tgId, lane, sInvRms, sOut);
+        threadgroup half sOut[4 * 8 * 32];
+        threadgroup float sgV[8 * 4];
+        threadgroup uint sgI[8 * 4];
+        kv_lmhead_nax_argmax_impl<8>(X, W, ss, pv, pi, p, tgId, sgId, lane, sInvRms, sOut, sgV, sgI);
     }
-    kernel void kv_lmhead_nax_argmax_m16_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device const float* ss [[buffer(2)]], device float* pv [[buffer(3)]], device uint* pi [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    kernel void kv_lmhead_nax_argmax_m16_f16(device half* X [[buffer(0)]], device half* W [[buffer(1)]], device const float* ss [[buffer(2)]], device float* pv [[buffer(3)]], device uint* pi [[buffer(4)]], constant Dim3RMS& p [[buffer(5)]], uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
         threadgroup float sInvRms[16];
-        threadgroup half sOut[16 * 32];
-        kv_lmhead_nax_argmax_impl<16>(X, W, ss, pv, pi, p, tgId, lane, sInvRms, sOut);
+        threadgroup half sOut[4 * 16 * 32];
+        threadgroup float sgV[16 * 4];
+        threadgroup uint sgI[16 * 4];
+        kv_lmhead_nax_argmax_impl<16>(X, W, ss, pv, pi, p, tgId, sgId, lane, sInvRms, sOut, sgV, sgI);
     }
     """
 }
