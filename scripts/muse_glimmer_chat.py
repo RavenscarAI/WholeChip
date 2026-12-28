@@ -797,6 +797,8 @@ def target_forward_with_taps(
     return_tap_list: bool = False,
     last_only: bool = False,
     compute_logits: bool = True,
+    custom_masks: Optional[List] = None,
+    pos_ids: Optional[mx.array] = None,
 ) -> Tuple[Optional[mx.array], Optional[object]]:
     """Runs Muse Glimmer 1.5 forward pass and taps hidden states at `tap_layers`.
     When `greedy_only=True`, skips monotonic `output_multiplier` + `tanh` softcap (identical argmax!).
@@ -804,13 +806,17 @@ def target_forward_with_taps(
     m = model.model
     h = m.embed_tokens(inputs)
     h = mx.fast.rms_norm(h, None, m.embed_eps)
-    masks = m._masks(h, cache)
+    masks = custom_masks if custom_masks is not None else m._masks(h, cache)
     tap_set = set(tap_layers) if tap_layers else set()
-    tapped = []
-    for idx, (layer, c, mask) in enumerate(zip(m.layers, cache, masks)):
-        h = layer(h, mask, c)
-        if idx in tap_set:
-            tapped.append(h)
+    if getattr(m, "_wc_fused_layers", False):
+        import trellis_kernels as _tk
+        h, tapped = _tk.forward_muse_fused_layers(model, h, cache, masks, tap_set, pos_ids=pos_ids)
+    else:
+        tapped = []
+        for idx, (layer, c, mask) in enumerate(zip(m.layers, cache, masks)):
+            h = layer(h, mask, c)
+            if idx in tap_set:
+                tapped.append(h)
     logits = None
     if compute_logits:
         h_out = m.norm(h[:, -1:, :] if last_only else h)

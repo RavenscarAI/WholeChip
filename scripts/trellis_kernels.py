@@ -33,6 +33,50 @@ _STQ_M3_QKVG_CACHE = {}
 _STQ_M3_GU_CACHE = {}
 _STQ_FEW_GU_CACHE = {}
 _STQ_AUX_CACHE = {}
+_R_BUF_CACHE = {}
+_ROPE_INV_FREQ_CACHE = {}
+_POS_IDS_CACHE = None
+_FLOAT2_BUF_CACHE = {}
+
+
+def _get_r_buf(r: int) -> mx.array:
+    buf = _R_BUF_CACHE.get(r)
+    if buf is None:
+        buf = mx.array([r], dtype=mx.uint32)
+        mx.eval(buf)
+        _R_BUF_CACHE[r] = buf
+    return buf
+
+
+def _get_float2_buf(a: float, b: float) -> mx.array:
+    key = (a, b)
+    buf = _FLOAT2_BUF_CACHE.get(key)
+    if buf is None:
+        buf = mx.array([a, b], dtype=mx.float32)
+        mx.eval(buf)
+        _FLOAT2_BUF_CACHE[key] = buf
+    return buf
+
+
+def _get_rope_inv_freq(base: float, head_dim: int = 128) -> mx.array:
+    key = (float(base), int(head_dim))
+    arr = _ROPE_INV_FREQ_CACHE.get(key)
+    if arr is None:
+        half = head_dim // 2
+        arr = mx.array([float(base) ** (-2.0 * i / float(head_dim)) for i in range(half)], dtype=mx.float32)
+        mx.eval(arr)
+        _ROPE_INV_FREQ_CACHE[key] = arr
+    return arr
+
+
+def _get_seq_pos_ids(length: int) -> mx.array:
+    global _POS_IDS_CACHE
+    if length <= 512:
+        if _POS_IDS_CACHE is None:
+            _POS_IDS_CACHE = mx.arange(512, dtype=mx.uint32)
+            mx.eval(_POS_IDS_CACHE)
+        return _POS_IDS_CACHE
+    return mx.arange(length, dtype=mx.uint32)
 
 
 _STQ_DEC_FAST = """
@@ -333,6 +377,703 @@ def _get_aux_kernel(gdict: dict, key: str):
                 *(device half2*)(hk + off) = half2(half(vk[2 * h]), half(vk[2 * h + 1]));
                 *(device half2*)(hv + off) = half2(half(vv[2 * h]), half(vv[2 * h + 1]));
                 *(device half2*)(hg + off) = half2(half(vg[2 * h]), half(vg[2 * h + 1]));
+            }
+            """,
+        )
+    elif key == "m3_in_gated_t":
+        k = mx.fast.metal_kernel(
+            name="wc_stq_m3_in_gated_t",
+            input_names=["x", "gate", "d", "r_buf"],
+            output_names=["out"],
+            header=fwht,
+            source="""
+            const uint l = thread_index_in_simdgroup;
+            const uint h = threadgroup_position_in_grid.x;
+            const uint b = h * 128 + l * 4;
+            const uint r = threadgroup_position_in_grid.y;
+            const uint R = r_buf[0];
+            float4 v = 0;
+            if (r < R) {
+                vec<TI, 4> xt = *(const device vec<TI, 4>*)(x + (h * R + r) * 128 + l * 4);
+                vec<TI, 4> gt = *(const device vec<TI, 4>*)(gate + r * XW + b);
+                float4 xv = float4(xt.x, xt.y, xt.z, xt.w);
+                float4 gv = float4(gt.x, gt.y, gt.z, gt.w);
+                float4 sig = 1.0f / (1.0f + exp(-gv));
+                v = float4(bfloat4(xv * sig)) * (*(const device float4*)(d + b));
+                fwht128(v, l);
+            }
+            *(device vec<TO, 4>*)(out + r * OW + b) = vec<TO, 4>(TO(v.x), TO(v.y), TO(v.z), TO(v.w));
+            """,
+        )
+    elif key == "nax_in_gated_t":
+        k = mx.fast.metal_kernel(
+            name="wc_stq_nax_in_gated_t",
+            input_names=["x", "gate", "d", "r_buf"],
+            output_names=["out"],
+            header=fwht,
+            source="""
+            const uint l = thread_index_in_simdgroup;
+            const uint h_idx = threadgroup_position_in_grid.x;
+            const uint b = h_idx * 128 + l * 4;
+            const uint r = threadgroup_position_in_grid.y;
+            const uint R = r_buf[0];
+            float4 v = 0;
+            if (r < R) {
+                vec<TI, 4> xt = *(const device vec<TI, 4>*)(x + (h_idx * R + r) * 128 + l * 4);
+                vec<TI, 4> gt = *(const device vec<TI, 4>*)(gate + r * XW + b);
+                float4 xv = float4(xt.x, xt.y, xt.z, xt.w);
+                float4 gv = float4(gt.x, gt.y, gt.z, gt.w);
+                float4 sig = 1.0f / (1.0f + exp(-gv));
+                v = float4(bfloat4(xv * sig)) * (*(const device float4*)(d + b));
+                fwht128(v, l);
+            }
+            const uint tile = b / 16, q = b % 16, fm = r % 8, hi = (r % 16) / 8, base = (r / 16 * IT + tile) * 256;
+            #pragma clang loop unroll(full)
+            for (uint h = 0; h < 2; h++) {
+                const uint p = q + 2 * h, g = (p % 8) / 2;
+                const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                device half* y = out + base + L * 8 + hi * 4 + (p / 8) * 2;
+                *(device half2*)y = half2(half(v[2 * h]), half(v[2 * h + 1]));
+            }
+            """,
+        )
+    elif key == "qk_norm_rope_t":
+        k = mx.fast.metal_kernel(
+            name="wc_qk_norm_rope_t",
+            input_names=["q_in", "k_in", "v_in", "inv_freq", "pos_ids", "meta", "params"],
+            output_names=["q_out", "k_out", "v_out"],
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint h_all = threadgroup_position_in_grid.x;
+            const uint r = threadgroup_position_in_grid.y;
+            const uint L = meta[0];
+            const uint offset = meta[1];
+            const float qk_scale = float(bfloat(params[0]));
+            const float eps = params[1];
+            if (h_all < NH) {
+                const uint h = h_all;
+                float4 val = float4(*(const device bfloat4*)(q_in + (r * NH + h) * 128 + lane * 4));
+                float ss = simd_sum(dot(val, val));
+                float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);
+                val = float4(bfloat4(val * inv));
+                val = float4(bfloat4(val * qk_scale));
+                if (USE_ROPE) {
+                    float4 partner = simd_shuffle_xor(val, 16);
+                    float pos = float(offset + pos_ids[r]);
+                    float4 invf = *(const device float4*)(inv_freq + ((lane & 15u) << 2));
+                    float4 th = pos * invf;
+                    float4 cv = cos(th), sv = sin(th);
+                    val = (lane < 16u) ? (val * cv - partner * sv) : (val * cv + partner * sv);
+                }
+                *(device bfloat4*)(q_out + (h * L + r) * 128 + lane * 4) = bfloat4(val);
+            } else if (h_all < NH + NKV) {
+                const uint h = h_all - NH;
+                float4 val = float4(*(const device bfloat4*)(k_in + (r * NKV + h) * 128 + lane * 4));
+                float ss = simd_sum(dot(val, val));
+                float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);
+                val = float4(bfloat4(val * inv));
+                if (USE_ROPE) {
+                    float4 partner = simd_shuffle_xor(val, 16);
+                    float pos = float(offset + pos_ids[r]);
+                    float4 invf = *(const device float4*)(inv_freq + ((lane & 15u) << 2));
+                    float4 th = pos * invf;
+                    float4 cv = cos(th), sv = sin(th);
+                    val = (lane < 16u) ? (val * cv - partner * sv) : (val * cv + partner * sv);
+                }
+                *(device bfloat4*)(k_out + (h * L + r) * 128 + lane * 4) = bfloat4(val);
+            } else {
+                const uint h = h_all - (NH + NKV);
+                *(device bfloat4*)(v_out + (h * L + r) * 128 + lane * 4) =
+                    *(const device bfloat4*)(v_in + (r * NKV + h) * 128 + lane * 4);
+            }
+            """,
+        )
+    elif key == "norm_res_add":
+        k = mx.fast.metal_kernel(
+            name="wc_norm_res_add",
+            input_names=["res_in", "h_in", "w_post", "eps_buf"],
+            output_names=["res_out"],
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            constexpr uint NBLK = XW / 128;
+            threadgroup float tg_ss[16];
+            float4 h_reg[4];
+            float ss = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv;
+                ss += dot(hv, hv);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) tg_ss[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = simd_sum((lane < 16) ? tg_ss[lane] : 0.0f);
+            float inv = metal::precise::rsqrt(tot * (1.0f / float(XW)) + eps_buf[0]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                *(device bfloat4*)(res_out + r * XW + b) = bfloat4(rv + hn);
+            }
+            """,
+        )
+    elif key == "norm_in4_few":
+        k = mx.fast.metal_kernel(
+            name="wc_norm_in4_few",
+            input_names=["x_in", "w_in", "sq", "sk", "sv", "sg_d", "eps_buf"],
+            output_names=["xq", "xk", "xv", "xg"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            constexpr uint NBLK = XW / 128;
+            threadgroup float tg_ss[16];
+            float4 x_reg[4];
+            float ss = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 xv = float4(*(const device bfloat4*)(x_in + r * XW + b));
+                x_reg[cnt] = xv;
+                ss += dot(xv, xv);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) tg_ss[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = simd_sum((lane < 16) ? tg_ss[lane] : 0.0f);
+            float inv = metal::precise::rsqrt(tot * (1.0f / float(XW)) + eps_buf[0]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wv = float4(*(const device bfloat4*)(w_in + b));
+                float4 x0 = float4(bfloat4(x_reg[cnt] * inv * wv));
+                float4 vq = x0 * (*(const device float4*)(sq + b));   fwht128(vq, lane); *(device float4*)(xq + r * XW + b) = vq;
+                float4 vk = x0 * (*(const device float4*)(sk + b));   fwht128(vk, lane); *(device float4*)(xk + r * XW + b) = vk;
+                float4 vv = x0 * (*(const device float4*)(sv + b));   fwht128(vv, lane); *(device float4*)(xv + r * XW + b) = vv;
+                float4 vg = x0 * (*(const device float4*)(sg_d + b)); fwht128(vg, lane); *(device float4*)(xg + r * XW + b) = vg;
+            }
+            """,
+        )
+    elif key == "norm_in4_nax":
+        k = mx.fast.metal_kernel(
+            name="wc_norm_in4_nax",
+            input_names=["x_in", "w_in", "sq", "sk", "sv", "sg_d", "eps_buf", "r_buf"],
+            output_names=["hq", "hk", "hv", "hg"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            const uint R    = r_buf[0];
+            constexpr uint NBLK = XW / 128;
+            const uint fm = r % 8, hi = (r % 16) / 8;
+            if (r >= R) {
+                for (uint blk = sg; blk < NBLK; blk += 16) {
+                    const uint b = blk * 128 + lane * 4;
+                    const uint tile = b / 16, q = b % 16, base = (r / 16 * IT + tile) * 256;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; h++) {
+                        const uint p = q + 2 * h, g = (p % 8) / 2;
+                        const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                        const uint off = base + L * 8 + hi * 4 + (p / 8) * 2;
+                        *(device half2*)(hq + off) = half2(0.0h); *(device half2*)(hk + off) = half2(0.0h);
+                        *(device half2*)(hv + off) = half2(0.0h); *(device half2*)(hg + off) = half2(0.0h);
+                    }
+                }
+                return;
+            }
+            threadgroup float tg_ss[16];
+            float4 x_reg[4];
+            float ss = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 xv = float4(*(const device bfloat4*)(x_in + r * XW + b));
+                x_reg[cnt] = xv;
+                ss += dot(xv, xv);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) tg_ss[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = simd_sum((lane < 16) ? tg_ss[lane] : 0.0f);
+            float inv = metal::precise::rsqrt(tot * (1.0f / float(XW)) + eps_buf[0]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wv = float4(*(const device bfloat4*)(w_in + b));
+                float4 x0 = float4(bfloat4(x_reg[cnt] * inv * wv));
+                float4 vq = x0 * (*(const device float4*)(sq + b));   fwht128(vq, lane);
+                float4 vk = x0 * (*(const device float4*)(sk + b));   fwht128(vk, lane);
+                float4 vv = x0 * (*(const device float4*)(sv + b));   fwht128(vv, lane);
+                float4 vg = x0 * (*(const device float4*)(sg_d + b)); fwht128(vg, lane);
+                const uint tile = b / 16, q = b % 16, base = (r / 16 * IT + tile) * 256;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; h++) {
+                    const uint p = q + 2 * h, g = (p % 8) / 2;
+                    const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                    const uint off = base + L * 8 + hi * 4 + (p / 8) * 2;
+                    *(device half2*)(hq + off) = half2(half(vq[2 * h]), half(vq[2 * h + 1]));
+                    *(device half2*)(hk + off) = half2(half(vk[2 * h]), half(vk[2 * h + 1]));
+                    *(device half2*)(hv + off) = half2(half(vv[2 * h]), half(vv[2 * h + 1]));
+                    *(device half2*)(hg + off) = half2(half(vg[2 * h]), half(vg[2 * h + 1]));
+                }
+            }
+            """,
+        )
+    elif key == "norm_in4_m3":
+        k = mx.fast.metal_kernel(
+            name="wc_norm_in4_m3",
+            input_names=["x_in", "w_in", "sq", "sk", "sv", "sg_d", "eps_buf", "r_buf"],
+            output_names=["xq", "xk", "xv", "xg"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            const uint R    = r_buf[0];
+            constexpr uint NBLK = XW / 128;
+            if (r >= R) {
+                for (uint blk = sg; blk < NBLK; blk += 16) {
+                    const uint off = r * XW + blk * 128 + lane * 4;
+                    *(device half4*)(xq + off) = half4(0.0h); *(device half4*)(xk + off) = half4(0.0h);
+                    *(device half4*)(xv + off) = half4(0.0h); *(device half4*)(xg + off) = half4(0.0h);
+                }
+                return;
+            }
+            threadgroup float tg_ss[16];
+            float4 x_reg[4];
+            float ss = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 xv = float4(*(const device bfloat4*)(x_in + r * XW + b));
+                x_reg[cnt] = xv;
+                ss += dot(xv, xv);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) tg_ss[sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = simd_sum((lane < 16) ? tg_ss[lane] : 0.0f);
+            float inv = metal::precise::rsqrt(tot * (1.0f / float(XW)) + eps_buf[0]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wv = float4(*(const device bfloat4*)(w_in + b));
+                float4 x0 = float4(bfloat4(x_reg[cnt] * inv * wv));
+                float4 vq = x0 * (*(const device float4*)(sq + b));   fwht128(vq, lane);
+                float4 vk = x0 * (*(const device float4*)(sk + b));   fwht128(vk, lane);
+                float4 vv = x0 * (*(const device float4*)(sv + b));   fwht128(vv, lane);
+                float4 vg = x0 * (*(const device float4*)(sg_d + b)); fwht128(vg, lane);
+                const uint off = r * XW + b;
+                *(device half4*)(xq + off) = half4(half(vq.x), half(vq.y), half(vq.z), half(vq.w));
+                *(device half4*)(xk + off) = half4(half(vk.x), half(vk.y), half(vk.z), half(vk.w));
+                *(device half4*)(xv + off) = half4(half(vv.x), half(vv.y), half(vv.z), half(vv.w));
+                *(device half4*)(xg + off) = half4(half(vg.x), half(vg.y), half(vg.z), half(vg.w));
+            }
+            """,
+        )
+    elif key == "nrn_pair_few":
+        k = mx.fast.metal_kernel(
+            name="wc_nrn_pair_few",
+            input_names=["res_in", "h_in", "w_post", "w_pre", "dg", "du", "eps_buf"],
+            output_names=["res_out", "xg", "xu"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            constexpr uint NBLK = XW / 128;
+            threadgroup float tg_ss[16];
+            float4 h_reg[4], res_reg[4];
+            float ss1 = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv;
+                ss1 += dot(hv, hv);
+            }
+            ss1 = simd_sum(ss1);
+            if (lane == 0) tg_ss[sg] = ss1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float ss2 = 0.0f;
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv1 * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                bfloat4 rout = bfloat4(rv + hn);
+                *(device bfloat4*)(res_out + r * XW + b) = rout;
+                float4 rf = float4(rout);
+                res_reg[cnt] = rf;
+                ss2 += dot(rf, rf);
+            }
+            ss2 = simd_sum(ss2);
+            if (lane == 0) tg_ss[sg] = ss2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 w2 = float4(*(const device bfloat4*)(w_pre + b));
+                float4 xv = float4(bfloat4(res_reg[cnt] * inv2 * w2));
+                float4 vg = xv * (*(const device float4*)(dg + b)); fwht128(vg, lane); *(device float4*)(xg + r * XW + b) = vg;
+                float4 vu = xv * (*(const device float4*)(du + b)); fwht128(vu, lane); *(device float4*)(xu + r * XW + b) = vu;
+            }
+            """,
+        )
+    elif key == "nrn_pair_nax":
+        k = mx.fast.metal_kernel(
+            name="wc_nrn_pair_nax",
+            input_names=["res_in", "h_in", "w_post", "w_pre", "dg", "du", "eps_buf", "r_buf"],
+            output_names=["res_out", "hg", "hu"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            const uint R    = r_buf[0];
+            constexpr uint NBLK = XW / 128;
+            const uint fm = r % 8, hi = (r % 16) / 8;
+            if (r >= R) {
+                for (uint blk = sg; blk < NBLK; blk += 16) {
+                    const uint b = blk * 128 + lane * 4;
+                    const uint tile = b / 16, q = b % 16, base = (r / 16 * IT + tile) * 256;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; h++) {
+                        const uint p = q + 2 * h, g = (p % 8) / 2;
+                        const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                        const uint off = base + L * 8 + hi * 4 + (p / 8) * 2;
+                        *(device half2*)(hg + off) = half2(0.0h);
+                        *(device half2*)(hu + off) = half2(0.0h);
+                    }
+                }
+                return;
+            }
+            threadgroup float tg_ss[16];
+            float4 h_reg[4], res_reg[4];
+            float ss1 = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv;
+                ss1 += dot(hv, hv);
+            }
+            ss1 = simd_sum(ss1);
+            if (lane == 0) tg_ss[sg] = ss1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float ss2 = 0.0f;
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv1 * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                bfloat4 rout = bfloat4(rv + hn);
+                *(device bfloat4*)(res_out + r * XW + b) = rout;
+                float4 rf = float4(rout);
+                res_reg[cnt] = rf;
+                ss2 += dot(rf, rf);
+            }
+            ss2 = simd_sum(ss2);
+            if (lane == 0) tg_ss[sg] = ss2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 w2 = float4(*(const device bfloat4*)(w_pre + b));
+                float4 xv = float4(bfloat4(res_reg[cnt] * inv2 * w2));
+                float4 vg = xv * (*(const device float4*)(dg + b)); fwht128(vg, lane);
+                float4 vu = xv * (*(const device float4*)(du + b)); fwht128(vu, lane);
+                const uint tile = b / 16, q = b % 16, base = (r / 16 * IT + tile) * 256;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; h++) {
+                    const uint p = q + 2 * h, g = (p % 8) / 2;
+                    const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                    const uint off = base + L * 8 + hi * 4 + (p / 8) * 2;
+                    *(device half2*)(hg + off) = half2(half(vg[2 * h]), half(vg[2 * h + 1]));
+                    *(device half2*)(hu + off) = half2(half(vu[2 * h]), half(vu[2 * h + 1]));
+                }
+            }
+            """,
+        )
+    elif key == "nrn_pair_m3":
+        k = mx.fast.metal_kernel(
+            name="wc_nrn_pair_m3",
+            input_names=["res_in", "h_in", "w_post", "w_pre", "dg", "du", "eps_buf", "r_buf"],
+            output_names=["res_out", "xg", "xu"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            const uint R    = r_buf[0];
+            constexpr uint NBLK = XW / 128;
+            if (r >= R) {
+                for (uint blk = sg; blk < NBLK; blk += 16) {
+                    const uint off = r * XW + blk * 128 + lane * 4;
+                    *(device half4*)(xg + off) = half4(0.0h);
+                    *(device half4*)(xu + off) = half4(0.0h);
+                }
+                return;
+            }
+            threadgroup float tg_ss[16];
+            float4 h_reg[4], res_reg[4];
+            float ss1 = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv;
+                ss1 += dot(hv, hv);
+            }
+            ss1 = simd_sum(ss1);
+            if (lane == 0) tg_ss[sg] = ss1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float ss2 = 0.0f;
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv1 * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                bfloat4 rout = bfloat4(rv + hn);
+                *(device bfloat4*)(res_out + r * XW + b) = rout;
+                float4 rf = float4(rout);
+                res_reg[cnt] = rf;
+                ss2 += dot(rf, rf);
+            }
+            ss2 = simd_sum(ss2);
+            if (lane == 0) tg_ss[sg] = ss2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 w2 = float4(*(const device bfloat4*)(w_pre + b));
+                float4 xv = float4(bfloat4(res_reg[cnt] * inv2 * w2));
+                float4 vg = xv * (*(const device float4*)(dg + b)); fwht128(vg, lane);
+                float4 vu = xv * (*(const device float4*)(du + b)); fwht128(vu, lane);
+                const uint off = r * XW + b;
+                *(device half4*)(xg + off) = half4(half(vg.x), half(vg.y), half(vg.z), half(vg.w));
+                *(device half4*)(xu + off) = half4(half(vu.x), half(vu.y), half(vu.z), half(vu.w));
+            }
+            """,
+        )
+    elif key == "nrn_in4_few":
+        k = mx.fast.metal_kernel(
+            name="wc_nrn_in4_few",
+            input_names=["res_in", "h_in", "w_post", "w_pre", "sq", "sk", "sv", "sg_d", "eps_buf"],
+            output_names=["res_out", "xq", "xk", "xv", "xg"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            constexpr uint NBLK = XW / 128;
+            threadgroup float tg_ss[16];
+            float4 h_reg[4], res_reg[4];
+            float ss1 = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv;
+                ss1 += dot(hv, hv);
+            }
+            ss1 = simd_sum(ss1);
+            if (lane == 0) tg_ss[sg] = ss1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float ss2 = 0.0f;
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv1 * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                bfloat4 rout = bfloat4(rv + hn);
+                *(device bfloat4*)(res_out + r * XW + b) = rout;
+                float4 rf = float4(rout);
+                res_reg[cnt] = rf;
+                ss2 += dot(rf, rf);
+            }
+            ss2 = simd_sum(ss2);
+            if (lane == 0) tg_ss[sg] = ss2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 w2 = float4(*(const device bfloat4*)(w_pre + b));
+                float4 x0 = float4(bfloat4(res_reg[cnt] * inv2 * w2));
+                float4 vq = x0 * (*(const device float4*)(sq + b));   fwht128(vq, lane); *(device float4*)(xq + r * XW + b) = vq;
+                float4 vk = x0 * (*(const device float4*)(sk + b));   fwht128(vk, lane); *(device float4*)(xk + r * XW + b) = vk;
+                float4 vv = x0 * (*(const device float4*)(sv + b));   fwht128(vv, lane); *(device float4*)(xv + r * XW + b) = vv;
+                float4 vg = x0 * (*(const device float4*)(sg_d + b)); fwht128(vg, lane); *(device float4*)(xg + r * XW + b) = vg;
+            }
+            """,
+        )
+    elif key == "nrn_in4_nax":
+        k = mx.fast.metal_kernel(
+            name="wc_nrn_in4_nax",
+            input_names=["res_in", "h_in", "w_post", "w_pre", "sq", "sk", "sv", "sg_d", "eps_buf", "r_buf"],
+            output_names=["res_out", "hq", "hk", "hv", "hg"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            const uint R    = r_buf[0];
+            constexpr uint NBLK = XW / 128;
+            const uint fm = r % 8, hi = (r % 16) / 8;
+            if (r >= R) {
+                for (uint blk = sg; blk < NBLK; blk += 16) {
+                    const uint b = blk * 128 + lane * 4;
+                    const uint tile = b / 16, q = b % 16, base = (r / 16 * IT + tile) * 256;
+                    #pragma clang loop unroll(full)
+                    for (uint h = 0; h < 2; h++) {
+                        const uint p = q + 2 * h, g = (p % 8) / 2;
+                        const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                        const uint off = base + L * 8 + hi * 4 + (p / 8) * 2;
+                        *(device half2*)(hq + off) = half2(0.0h); *(device half2*)(hk + off) = half2(0.0h);
+                        *(device half2*)(hv + off) = half2(0.0h); *(device half2*)(hg + off) = half2(0.0h);
+                    }
+                }
+                return;
+            }
+            threadgroup float tg_ss[16];
+            float4 h_reg[4], res_reg[4];
+            float ss1 = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv_v = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv_v;
+                ss1 += dot(hv_v, hv_v);
+            }
+            ss1 = simd_sum(ss1);
+            if (lane == 0) tg_ss[sg] = ss1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float ss2 = 0.0f;
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv1 * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                bfloat4 rout = bfloat4(rv + hn);
+                *(device bfloat4*)(res_out + r * XW + b) = rout;
+                float4 rf = float4(rout);
+                res_reg[cnt] = rf;
+                ss2 += dot(rf, rf);
+            }
+            ss2 = simd_sum(ss2);
+            if (lane == 0) tg_ss[sg] = ss2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 w2 = float4(*(const device bfloat4*)(w_pre + b));
+                float4 x0 = float4(bfloat4(res_reg[cnt] * inv2 * w2));
+                float4 vq = x0 * (*(const device float4*)(sq + b));   fwht128(vq, lane);
+                float4 vk = x0 * (*(const device float4*)(sk + b));   fwht128(vk, lane);
+                float4 vv = x0 * (*(const device float4*)(sv + b));   fwht128(vv, lane);
+                float4 vg = x0 * (*(const device float4*)(sg_d + b)); fwht128(vg, lane);
+                const uint tile = b / 16, q = b % 16, base = (r / 16 * IT + tile) * 256;
+                #pragma clang loop unroll(full)
+                for (uint h = 0; h < 2; h++) {
+                    const uint p = q + 2 * h, g = (p % 8) / 2;
+                    const uint L = ((fm & 4) << 2) | ((g & 2) << 2) | ((fm & 3) << 1) | (g & 1);
+                    const uint off = base + L * 8 + hi * 4 + (p / 8) * 2;
+                    *(device half2*)(hq + off) = half2(half(vq[2 * h]), half(vq[2 * h + 1]));
+                    *(device half2*)(hk + off) = half2(half(vk[2 * h]), half(vk[2 * h + 1]));
+                    *(device half2*)(hv + off) = half2(half(vv[2 * h]), half(vv[2 * h + 1]));
+                    *(device half2*)(hg + off) = half2(half(vg[2 * h]), half(vg[2 * h + 1]));
+                }
+            }
+            """,
+        )
+    elif key == "nrn_in4_m3":
+        k = mx.fast.metal_kernel(
+            name="wc_nrn_in4_m3",
+            input_names=["res_in", "h_in", "w_post", "w_pre", "sq", "sk", "sv", "sg_d", "eps_buf", "r_buf"],
+            output_names=["res_out", "xq", "xk", "xv", "xg"],
+            header=fwht,
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint r    = threadgroup_position_in_grid.y;
+            const uint R    = r_buf[0];
+            constexpr uint NBLK = XW / 128;
+            if (r >= R) {
+                for (uint blk = sg; blk < NBLK; blk += 16) {
+                    const uint off = r * XW + blk * 128 + lane * 4;
+                    *(device half4*)(xq + off) = half4(0.0h); *(device half4*)(xk + off) = half4(0.0h);
+                    *(device half4*)(xv + off) = half4(0.0h); *(device half4*)(xg + off) = half4(0.0h);
+                }
+                return;
+            }
+            threadgroup float tg_ss[16];
+            float4 h_reg[4], res_reg[4];
+            float ss1 = 0.0f;
+            uint cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 hv_v = float4(*(const device bfloat4*)(h_in + r * XW + b));
+                h_reg[cnt] = hv_v;
+                ss1 += dot(hv_v, hv_v);
+            }
+            ss1 = simd_sum(ss1);
+            if (lane == 0) tg_ss[sg] = ss1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv1 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[0]);
+            float ss2 = 0.0f;
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 wp = float4(*(const device bfloat4*)(w_post + b));
+                float4 hn = float4(bfloat4(h_reg[cnt] * inv1 * wp));
+                float4 rv = float4(*(const device bfloat4*)(res_in + r * XW + b));
+                bfloat4 rout = bfloat4(rv + hn);
+                *(device bfloat4*)(res_out + r * XW + b) = rout;
+                float4 rf = float4(rout);
+                res_reg[cnt] = rf;
+                ss2 += dot(rf, rf);
+            }
+            ss2 = simd_sum(ss2);
+            if (lane == 0) tg_ss[sg] = ss2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv2 = metal::precise::rsqrt(simd_sum((lane < 16) ? tg_ss[lane] : 0.0f) * (1.0f / float(XW)) + eps_buf[1]);
+            cnt = 0;
+            for (uint blk = sg; blk < NBLK; blk += 16, cnt++) {
+                const uint b = blk * 128 + lane * 4;
+                float4 w2 = float4(*(const device bfloat4*)(w_pre + b));
+                float4 x0 = float4(bfloat4(res_reg[cnt] * inv2 * w2));
+                float4 vq = x0 * (*(const device float4*)(sq + b));   fwht128(vq, lane);
+                float4 vk = x0 * (*(const device float4*)(sk + b));   fwht128(vk, lane);
+                float4 vv = x0 * (*(const device float4*)(sv + b));   fwht128(vv, lane);
+                float4 vg = x0 * (*(const device float4*)(sg_d + b)); fwht128(vg, lane);
+                const uint off = r * XW + b;
+                *(device half4*)(xq + off) = half4(half(vq.x), half(vq.y), half(vq.z), half(vq.w));
+                *(device half4*)(xk + off) = half4(half(vk.x), half(vk.y), half(vk.z), half(vk.w));
+                *(device half4*)(xv + off) = half4(half(vv.x), half(vv.y), half(vv.z), half(vv.w));
+                *(device half4*)(xg + off) = half4(half(vg.x), half(vg.y), half(vg.z), half(vg.w));
             }
             """,
         )
@@ -2359,7 +3100,7 @@ def stq_metal3_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.arr
             S = min(2, it)
         else:
             S = min(2 if mb <= 2 else 1, it)
-        r_buf = mx.array([R], dtype=mx.uint32)
+        r_buf = _get_r_buf(R)
         rot_k = _get_aux_kernel(gdict, "rot_in_pad")
         xr = rot_k(
             inputs=[x, suh, r_buf],
@@ -2384,7 +3125,7 @@ def stq_metal3_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.arr
     rot_fn = gdict["rotate"]
     xr = rot_fn(x, suh, suh.size, mx.float16, True)
     r_blks = (R + 16 * TM - 1) // (16 * TM)
-    r_buf = mx.array([R], dtype=mx.uint32)
+    r_buf = _get_r_buf(R)
     k = _get_stq_m3_kernel(gdict, n)
     y = k(
         inputs=[xr, trellis, r_buf],
@@ -2411,7 +3152,7 @@ def stq_nax_matmul(gdict: dict, trellis: mx.array, suh: mx.array, svh: mx.array,
         use_rotout = (op >= 128) and (op % 4 == 0)
         use_tm2 = use_rotout and (B_raw >= 2)
         B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
-        r_buf = mx.array([R], dtype=mx.uint32)
+        r_buf = _get_r_buf(R)
         h = _get_aux_kernel(gdict, "nax_in_v2")(
             inputs=[x, suh, r_buf],
             template=[("TI", x.dtype), ("XW", xw), ("IT", it)],
@@ -2517,7 +3258,7 @@ def fused_trellis_mlp(
             B_raw = (R + 15) // 16
             use_tm2 = (B_raw >= 2)
             B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
-            r_buf = mx.array([R], dtype=mx.uint32)
+            r_buf = _get_r_buf(R)
             hg, hu = _get_aux_kernel(gdict, "nax_in_pair")(
                 inputs=[x2, suh_g, suh_u, r_buf],
                 template=[("TI", x2.dtype), ("XW", xw), ("IT", it_g)],
@@ -2568,7 +3309,7 @@ def fused_trellis_mlp(
             mb = min(4, max(1, (R + 7) // 8))
             r_blks = (R + 8 * mb - 1) // (8 * mb)
             r_pad = r_blks * 8 * mb
-            r_buf = mx.array([R], dtype=mx.uint32)
+            r_buf = _get_r_buf(R)
             xg, xu = _get_aux_kernel(gdict, "m3_in_pair")(
                 inputs=[x2, suh_g, suh_u, r_buf],
                 template=[("TI", x2.dtype), ("XW", xw), ("OW", suh_g.size)],
@@ -2622,7 +3363,7 @@ def fused_trellis_gated_oproj(gdict: dict, trellis_cls, o_proj, out_attn: mx.arr
     )
     if can_fuse:
         if R == 1:
-            r_buf = mx.array([1], dtype=mx.uint32)
+            r_buf = _get_r_buf(1)
             xr = _get_aux_kernel(gdict, "m3_in_gated")(
                 inputs=[x2, g2, o_proj.suh, r_buf],
                 template=[("TI", x2.dtype), ("TO", mx.float32), ("XW", xw), ("OW", o_proj.suh.size)],
@@ -2647,7 +3388,7 @@ def fused_trellis_gated_oproj(gdict: dict, trellis_cls, o_proj, out_attn: mx.arr
             B_raw = (R + 15) // 16
             use_tm2 = (B_raw >= 2)
             B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
-            r_buf = mx.array([R], dtype=mx.uint32)
+            r_buf = _get_r_buf(R)
             ho = _get_aux_kernel(gdict, "nax_in_gated")(
                 inputs=[x2, g2, o_proj.suh, r_buf],
                 template=[("TI", x2.dtype), ("XW", xw), ("IT", it)],
@@ -2681,7 +3422,7 @@ def fused_trellis_gated_oproj(gdict: dict, trellis_cls, o_proj, out_attn: mx.arr
             mb = min(4, max(1, (R + 7) // 8))
             r_blks = (R + 8 * mb - 1) // (8 * mb)
             r_pad = r_blks * 8 * mb
-            r_buf = mx.array([R], dtype=mx.uint32)
+            r_buf = _get_r_buf(R)
             xr = _get_aux_kernel(gdict, "m3_in_gated")(
                 inputs=[x2, g2, o_proj.suh, r_buf],
                 template=[("TI", x2.dtype), ("TO", mx.float16), ("XW", xw), ("OW", o_proj.suh.size)],
@@ -2758,7 +3499,7 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
             B_raw = (R + 15) // 16
             use_tm2 = (B_raw >= 2)
             B = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
-            r_buf = mx.array([R], dtype=mx.uint32)
+            r_buf = _get_r_buf(R)
             hq, hk, hv, hg = _get_aux_kernel(gdict, "nax_in4")(
                 inputs=[x2, qp.suh, kp.suh, vp.suh, gp.suh, r_buf],
                 template=[("TI", x2.dtype), ("XW", xw), ("IT", it)],
@@ -2801,7 +3542,7 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
             mb = min(4, max(1, (R + 7) // 8))
             r_blks = (R + 8 * mb - 1) // (8 * mb)
             r_pad = r_blks * 8 * mb
-            r_buf = mx.array([R], dtype=mx.uint32)
+            r_buf = _get_r_buf(R)
             xq, xk, xv, xg = _get_aux_kernel(gdict, "m3_in4")(
                 inputs=[x2, qp.suh, kp.suh, vp.suh, gp.suh, r_buf],
                 template=[("TI", x2.dtype), ("XW", xw), ("OW", qp.suh.size)],
@@ -2826,6 +3567,461 @@ def fused_trellis_qkvg(gdict: dict, trellis_cls, attn, x: mx.array):
                     ov.reshape(*sh[:-1], vp.dout), og.reshape(*sh[:-1], gp.dout))
 
     return qp(x), kp(x), vp(x), gp(x)
+
+
+def fused_qk_norm_rope_t(
+    gdict: dict,
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    n_heads: int,
+    n_kv_heads: int,
+    eps: float,
+    qk_scale_factor: float,
+    use_rope: bool,
+    rope_base: float,
+    offset: int,
+    pos_ids: Optional[mx.array] = None,
+) -> Tuple[mx.array, mx.array, mx.array]:
+    """Fused Q/K scaleless RMSNorm + Q scale + [B,L,H,D]->[B,H,L,D] transpose + NeoX RoPE (1 kernel vs 7!)."""
+    L = q.shape[1]
+    inv_freq = _get_rope_inv_freq(rope_base, 128)
+    pids = _get_seq_pos_ids(L) if pos_ids is None else pos_ids
+    meta = mx.array([L, offset], dtype=mx.uint32)
+    params = _get_float2_buf(qk_scale_factor, eps)
+    return _get_aux_kernel(gdict, "qk_norm_rope_t")(
+        inputs=[q, k, v, inv_freq, pids, meta, params],
+        template=[("NH", n_heads), ("NKV", n_kv_heads), ("USE_ROPE", 1 if use_rope else 0)],
+        grid=(32 * (n_heads + 2 * n_kv_heads), L, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, n_heads, L, 128), (1, n_kv_heads, L, 128), (1, n_kv_heads, L, 128)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
+    )
+
+
+def fused_trellis_gated_oproj_t(gdict: dict, trellis_cls, o_proj, out_4d: mx.array, gate: mx.array) -> mx.array:
+    """Zero-copy gated o_proj consuming `[1, n_heads, L, 128]` directly from SDPA without transpose copy."""
+    B, nh, R, hd = out_4d.shape
+    xw = nh * hd
+    g2 = gate.reshape(-1, xw)
+    op, it, _, nw = o_proj.trellis.shape
+    n = 2 * nw
+    can_fuse = (
+        (B == 1) and (hd == 128)
+        and (6 * n <= 256) and (op % 4 == 0) and (it % 8 == 0)
+        and (xw == o_proj.suh.size) and (o_proj.dout == o_proj.svh.size)
+        and (out_4d.dtype == mx.bfloat16) and (g2.dtype == mx.bfloat16)
+    )
+    if can_fuse:
+        if R == 1:
+            r_buf = _get_r_buf(1)
+            xr = _get_aux_kernel(gdict, "m3_in_gated_t")(
+                inputs=[out_4d, g2, o_proj.suh, r_buf],
+                template=[("TI", out_4d.dtype), ("TO", mx.float32), ("XW", xw), ("OW", o_proj.suh.size)],
+                grid=(32 * (it // 8), 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(1, o_proj.suh.size)],
+                output_dtypes=[mx.float32],
+            )[0]
+            S = min(2 if (128 <= op <= 256) else 4, it)
+            ng = 4 * S
+            y = _get_few_v2_kernel(gdict, n)(
+                inputs=[xr, o_proj.trellis, o_proj.svh],
+                template=[("TO", out_4d.dtype), ("N", n), ("IT", it), ("S", S), ("OW", o_proj.dout)],
+                grid=(32 * ng * (op // 4), 1, 1),
+                threadgroup=(32 * ng, 1, 1),
+                output_shapes=[(1, o_proj.dout)],
+                output_dtypes=[out_4d.dtype],
+            )[0]
+            return y.reshape(1, 1, o_proj.dout)
+
+        if trellis_cls.path == "fast" and R <= 512:
+            B_raw = (R + 15) // 16
+            use_tm2 = (B_raw >= 2)
+            Bp = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
+            r_buf = _get_r_buf(R)
+            ho = _get_aux_kernel(gdict, "nax_in_gated_t")(
+                inputs=[out_4d, g2, o_proj.suh, r_buf],
+                template=[("TI", out_4d.dtype), ("XW", xw), ("IT", it)],
+                grid=(32 * (it // 8), Bp * 16, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(Bp, it, 256)],
+                output_dtypes=[mx.float16],
+            )[0]
+            if use_tm2:
+                y = _get_nax_rotout_tm2_kernel(gdict, n)(
+                    inputs=[ho, o_proj.trellis, o_proj.svh, r_buf],
+                    template=[("TO", out_4d.dtype), ("N", n), ("IT", it), ("OW", o_proj.dout), ("S", 1)],
+                    grid=(32 * 4 * (op // 4), Bp // 2, 1),
+                    threadgroup=(32 * 4, 1, 1),
+                    output_shapes=[(R, o_proj.dout)],
+                    output_dtypes=[out_4d.dtype],
+                )[0]
+                return y.reshape(1, R, o_proj.dout)
+            S = min(4 if op < 512 else 2, it)
+            y = _get_nax_rotout_kernel(gdict, n)(
+                inputs=[ho, o_proj.trellis, o_proj.svh, r_buf],
+                template=[("TO", out_4d.dtype), ("N", n), ("IT", it), ("OW", o_proj.dout), ("S", S)],
+                grid=(32 * 4 * S * (op // 4), Bp, 1),
+                threadgroup=(32 * 4 * S, 1, 1),
+                output_shapes=[(R, o_proj.dout)],
+                output_dtypes=[out_4d.dtype],
+            )[0]
+            return y.reshape(1, R, o_proj.dout)
+
+        if trellis_cls.path != "fast" and 5 <= R <= 512:
+            mb = min(4, max(1, (R + 7) // 8))
+            r_blks = (R + 8 * mb - 1) // (8 * mb)
+            r_pad = r_blks * 8 * mb
+            r_buf = _get_r_buf(R)
+            xr = _get_aux_kernel(gdict, "m3_in_gated_t")(
+                inputs=[out_4d, g2, o_proj.suh, r_buf],
+                template=[("TI", out_4d.dtype), ("TO", mx.float16), ("XW", xw), ("OW", o_proj.suh.size)],
+                grid=(32 * (it // 8), r_pad, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(r_pad, o_proj.suh.size)],
+                output_dtypes=[mx.float16],
+            )[0]
+            S = min(2, it)
+            y = _get_stq_m3_v2_kernel(gdict, n)(
+                inputs=[xr, o_proj.trellis, o_proj.svh, r_buf],
+                template=[("TO", out_4d.dtype), ("N", n), ("IT", it), ("OW", o_proj.dout), ("MB", mb), ("S", S)],
+                grid=(32 * 4 * S * (op // 4), r_blks, 1),
+                threadgroup=(32 * 4 * S, 1, 1),
+                output_shapes=[(R, o_proj.dout)],
+                output_dtypes=[out_4d.dtype],
+            )[0]
+            return y.reshape(1, R, o_proj.dout)
+
+    out_flat = out_4d.transpose(0, 2, 1, 3).reshape(B, R, xw)
+    return fused_trellis_gated_oproj(gdict, trellis_cls, o_proj, out_flat, gate)
+
+
+def _can_fuse_layer_ultra(layer, trellis_cls, xw: int) -> bool:
+    attn = layer.self_attn
+    mlp = layer.mlp
+    if not (
+        isinstance(attn.q_proj, trellis_cls) and isinstance(attn.k_proj, trellis_cls)
+        and isinstance(attn.v_proj, trellis_cls) and isinstance(attn.gate_proj, trellis_cls)
+        and isinstance(attn.o_proj, trellis_cls)
+        and isinstance(mlp.gate_proj, trellis_cls) and isinstance(mlp.up_proj, trellis_cls)
+        and isinstance(mlp.down_proj, trellis_cls)
+    ):
+        return False
+    if attn.head_dim != 128 or (xw % 128 != 0) or (xw // 128 > 64):
+        return False
+    nw_q = attn.q_proj.trellis.shape[3]
+    nw_m = mlp.gate_proj.trellis.shape[3]
+    nw_d = mlp.down_proj.trellis.shape[3]
+    if not (nw_q == attn.k_proj.trellis.shape[3] == attn.v_proj.trellis.shape[3] == attn.gate_proj.trellis.shape[3]):
+        return False
+    return (12 * nw_q <= 256) and (12 * nw_m <= 256) and (12 * nw_d <= 256)
+
+
+def forward_muse_fused_layers(
+    model,
+    h: mx.array,
+    cache,
+    masks,
+    tap_set: set,
+    pos_ids: Optional[mx.array] = None,
+) -> Tuple[mx.array, List[mx.array]]:
+    """Ultra-fused 10-kernel/layer Muse Glimmer 1.5 forward pass:
+    Fuses inter-layer post_ffn_norm + residual + next input_layernorm + in4,
+    intra-layer post_attn_norm + residual + pre_ffn_norm + in_pair,
+    QK-norm + scale + transpose + NeoX RoPE, and zero-copy SDPA -> gated o_proj!"""
+    from mlx_lm.models.muse_glimmer import scaled_dot_product_attention as _mlx_sdpa
+
+    m = model.model
+    layers = m.layers
+    trellis_cls = getattr(m, "_wc_trellis_cls", None)
+    if trellis_cls is None or h.shape[0] != 1 or h.dtype != mx.bfloat16:
+        tapped = []
+        for idx, (layer, c, mask) in enumerate(zip(layers, cache, masks)):
+            h = layer(h, mask, c)
+            if idx in tap_set:
+                tapped.append(h)
+        return h, tapped
+
+    R, xw = h.shape[1], h.shape[2]
+    is_nax = (trellis_cls.path == "fast")
+    if R == 1:
+        mode = "few"
+    elif is_nax and R <= 512:
+        mode = "nax"
+    elif (not is_nax) and (5 <= R <= 512):
+        mode = "m3"
+    else:
+        tapped = []
+        for idx, (layer, c, mask) in enumerate(zip(layers, cache, masks)):
+            h = layer(h, mask, c)
+            if idx in tap_set:
+                tapped.append(h)
+        return h, tapped
+
+    gdict = trellis_cls.__call__.__globals__
+    can_flags = getattr(m, "_wc_layer_can_fuse", None)
+    if can_flags is None:
+        can_flags = [_can_fuse_layer_ultra(lay, trellis_cls, xw) for lay in layers]
+        m._wc_layer_can_fuse = can_flags
+
+    if not all(can_flags):
+        tapped = []
+        for idx, (layer, c, mask) in enumerate(zip(layers, cache, masks)):
+            h = layer(h, mask, c)
+            if idx in tap_set:
+                tapped.append(h)
+        return h, tapped
+
+    r_buf = _get_r_buf(R)
+    it_h = xw // 16
+    if mode == "nax":
+        B_raw = (R + 15) // 16
+        use_tm2 = (B_raw >= 2)
+        Bp = ((B_raw + 1) // 2) * 2 if use_tm2 else B_raw
+    elif mode == "m3":
+        mb = min(4, max(1, (R + 7) // 8))
+        r_blks = (R + 8 * mb - 1) // (8 * mb)
+        r_pad = r_blks * 8 * mb
+
+    # Layer 0 entry: fuse input_layernorm_0 + in4_0 into 1 kernel!
+    lay0 = layers[0]
+    a0 = lay0.self_attn
+    eps_in0 = _get_float2_buf(lay0.input_layernorm.eps, 0.0)
+    if mode == "few":
+        qkvg_in = _get_aux_kernel(gdict, "norm_in4_few")(
+            inputs=[h, lay0.input_layernorm.weight, a0.q_proj.suh, a0.k_proj.suh, a0.v_proj.suh, a0.gate_proj.suh, eps_in0],
+            template=[("XW", xw)],
+            grid=(512, 1, 1), threadgroup=(512, 1, 1),
+            output_shapes=[(1, xw)] * 4, output_dtypes=[mx.float32] * 4,
+        )
+    elif mode == "nax":
+        qkvg_in = _get_aux_kernel(gdict, "norm_in4_nax")(
+            inputs=[h, lay0.input_layernorm.weight, a0.q_proj.suh, a0.k_proj.suh, a0.v_proj.suh, a0.gate_proj.suh, eps_in0, r_buf],
+            template=[("XW", xw), ("IT", it_h)],
+            grid=(512, Bp * 16, 1), threadgroup=(512, 1, 1),
+            output_shapes=[(Bp, it_h, 256)] * 4, output_dtypes=[mx.float16] * 4,
+        )
+    else:
+        qkvg_in = _get_aux_kernel(gdict, "norm_in4_m3")(
+            inputs=[h, lay0.input_layernorm.weight, a0.q_proj.suh, a0.k_proj.suh, a0.v_proj.suh, a0.gate_proj.suh, eps_in0, r_buf],
+            template=[("XW", xw)],
+            grid=(512, r_pad, 1), threadgroup=(512, 1, 1),
+            output_shapes=[(r_pad, xw)] * 4, output_dtypes=[mx.float16] * 4,
+        )
+
+    tapped: List[mx.array] = []
+    n_layers = len(layers)
+    for idx in range(n_layers):
+        layer = layers[idx]
+        c = cache[idx]
+        mask = masks[idx]
+        attn = layer.self_attn
+        mlp = layer.mlp
+        qp, kp, vp, gp = attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj
+        mg, mu, md = mlp.gate_proj, mlp.up_proj, mlp.down_proj
+
+        # 1. QKVG projection from pre-rotated qkvg_in
+        op_q, it_q, _, nw_q = qp.trellis.shape
+        n_q = 2 * nw_q
+        ob_q, ob_k, ob_v, ob_g = op_q // 4, kp.trellis.shape[0] // 4, vp.trellis.shape[0] // 4, gp.trellis.shape[0] // 4
+        ob_tot = ob_q + ob_k + ob_v + ob_g
+        xq, xk, xv, xg = qkvg_in
+        if mode == "few":
+            S_q = min(4, it_q)
+            oq, ok, ov, og = _get_few_qkvg_kernel(gdict, n_q)(
+                inputs=[xq, qp.trellis, qp.svh, xk, kp.trellis, kp.svh,
+                        xv, vp.trellis, vp.svh, xg, gp.trellis, gp.svh],
+                template=[("TO", mx.bfloat16), ("N", n_q), ("IT", it_q), ("S", S_q),
+                          ("OB_Q", ob_q), ("OB_K", ob_k), ("OB_V", ob_v), ("OB_G", ob_g),
+                          ("OW_Q", qp.dout), ("OW_K", kp.dout), ("OW_V", vp.dout), ("OW_G", gp.dout)],
+                grid=(32 * 4 * S_q * ob_tot, 1, 1), threadgroup=(32 * 4 * S_q, 1, 1),
+                output_shapes=[(1, 1, qp.dout), (1, 1, kp.dout), (1, 1, vp.dout), (1, 1, gp.dout)],
+                output_dtypes=[mx.bfloat16] * 4,
+            )
+        elif mode == "nax":
+            if use_tm2:
+                oq, ok, ov, og = _get_nax_qkvg_tm2_kernel(gdict, n_q)(
+                    inputs=[xq, qp.trellis, qp.svh, xk, kp.trellis, kp.svh,
+                            xv, vp.trellis, vp.svh, xg, gp.trellis, gp.svh, r_buf],
+                    template=[("TO", mx.bfloat16), ("N", n_q), ("IT", it_q), ("S", 1),
+                              ("OB_Q", ob_q), ("OB_K", ob_k), ("OB_V", ob_v), ("OB_G", ob_g),
+                              ("OW_Q", qp.dout), ("OW_K", kp.dout), ("OW_V", vp.dout), ("OW_G", gp.dout)],
+                    grid=(32 * 4 * ob_tot, Bp // 2, 1), threadgroup=(32 * 4, 1, 1),
+                    output_shapes=[(1, R, qp.dout), (1, R, kp.dout), (1, R, vp.dout), (1, R, gp.dout)],
+                    output_dtypes=[mx.bfloat16] * 4,
+                )
+            else:
+                S_q = min(4, it_q)
+                oq, ok, ov, og = _get_nax_qkvg_kernel(gdict, n_q)(
+                    inputs=[xq, qp.trellis, qp.svh, xk, kp.trellis, kp.svh,
+                            xv, vp.trellis, vp.svh, xg, gp.trellis, gp.svh, r_buf],
+                    template=[("TO", mx.bfloat16), ("N", n_q), ("IT", it_q), ("S", S_q),
+                              ("OB_Q", ob_q), ("OB_K", ob_k), ("OB_V", ob_v), ("OB_G", ob_g),
+                              ("OW_Q", qp.dout), ("OW_K", kp.dout), ("OW_V", vp.dout), ("OW_G", gp.dout)],
+                    grid=(32 * 4 * S_q * ob_tot, Bp, 1), threadgroup=(32 * 4 * S_q, 1, 1),
+                    output_shapes=[(1, R, qp.dout), (1, R, kp.dout), (1, R, vp.dout), (1, R, gp.dout)],
+                    output_dtypes=[mx.bfloat16] * 4,
+                )
+        else:
+            S_q = min(2 if mb <= 2 else 1, it_q)
+            oq, ok, ov, og = _get_stq_m3_qkvg_kernel(gdict, n_q)(
+                inputs=[xq, qp.trellis, qp.svh, xk, kp.trellis, kp.svh,
+                        xv, vp.trellis, vp.svh, xg, gp.trellis, gp.svh, r_buf],
+                template=[("TO", mx.bfloat16), ("N", n_q), ("IT", it_q), ("MB", mb), ("S", S_q),
+                          ("OB_Q", ob_q), ("OB_K", ob_k), ("OB_V", ob_v), ("OB_G", ob_g),
+                          ("OW_Q", qp.dout), ("OW_K", kp.dout), ("OW_V", vp.dout), ("OW_G", gp.dout)],
+                grid=(32 * 4 * S_q * ob_tot, r_blks, 1), threadgroup=(32 * 4 * S_q, 1, 1),
+                output_shapes=[(1, R, qp.dout), (1, R, kp.dout), (1, R, vp.dout), (1, R, gp.dout)],
+                output_dtypes=[mx.bfloat16] * 4,
+            )
+
+        # 2. Fused QK-norm + qk_scale + transpose + NeoX RoPE (1 kernel vs 7!)
+        offset = c.offset if c is not None else 0
+        rope_base = getattr(attn.rope, "base", 500000.0) if attn.use_rope else 500000.0
+        q_t, k_t, v_t = fused_qk_norm_rope_t(
+            gdict, oq, ok, ov, attn.n_heads, attn.n_kv_heads,
+            attn.eps, attn.qk_scale_factor, attn.use_rope, rope_base, offset, pos_ids=pos_ids,
+        )
+
+        # 3. KV Cache + SDPA
+        if c is not None:
+            k_t, v_t = c.update_and_fetch(k_t, v_t)
+        attn_out_4d = _mlx_sdpa(q_t, k_t, v_t, cache=c, scale=attn.scale, mask=mask)
+
+        # 4. Zero-copy gated o_proj directly from [1, 32, R, 128]
+        h_attn = fused_trellis_gated_oproj_t(gdict, trellis_cls, attn.o_proj, attn_out_4d, og)
+
+        # 5. Fused post_attention_layernorm + residual + pre_feedforward_layernorm + in_pair (4 kernels -> 1!)
+        eps_mid = _get_float2_buf(layer.post_attention_layernorm.eps, layer.pre_feedforward_layernorm.eps)
+        op_g, it_g, _, nw_g = mg.trellis.shape
+        op_d, it_d, _, nw_d = md.trellis.shape
+        n_g, n_d = 2 * nw_g, 2 * nw_d
+        if mode == "few":
+            res_mid, mg_in, mu_in = _get_aux_kernel(gdict, "nrn_pair_few")(
+                inputs=[h, h_attn, layer.post_attention_layernorm.weight, layer.pre_feedforward_layernorm.weight, mg.suh, mu.suh, eps_mid],
+                template=[("XW", xw)],
+                grid=(512, 1, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, 1, xw), (1, xw), (1, xw)],
+                output_dtypes=[mx.bfloat16, mx.float32, mx.float32],
+            )
+            S_gu = min(2, it_g)
+            xd = _get_few_gu_kernel(gdict, n_g)(
+                inputs=[mg_in, mg.trellis, mg.svh, mu_in, mu.trellis, mu.svh, md.suh],
+                template=[("N", n_g), ("IT", it_g), ("S", S_gu), ("OW", md.suh.size)],
+                grid=(32 * 8 * S_gu * (op_g // 4), 1, 1), threadgroup=(32 * 8 * S_gu, 1, 1),
+                output_shapes=[(1, md.suh.size)], output_dtypes=[mx.float32],
+            )[0]
+            S_d = min(2 if (128 <= op_d <= 256) else 4, it_d)
+            h_mlp = _get_few_v2_kernel(gdict, n_d)(
+                inputs=[xd, md.trellis, md.svh],
+                template=[("TO", mx.bfloat16), ("N", n_d), ("IT", it_d), ("S", S_d), ("OW", md.dout)],
+                grid=(32 * 4 * S_d * (op_d // 4), 1, 1), threadgroup=(32 * 4 * S_d, 1, 1),
+                output_shapes=[(1, 1, md.dout)], output_dtypes=[mx.bfloat16],
+            )[0]
+        elif mode == "nax":
+            res_mid, mg_in, mu_in = _get_aux_kernel(gdict, "nrn_pair_nax")(
+                inputs=[h, h_attn, layer.post_attention_layernorm.weight, layer.pre_feedforward_layernorm.weight, mg.suh, mu.suh, eps_mid, r_buf],
+                template=[("XW", xw), ("IT", it_g)],
+                grid=(512, Bp * 16, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, R, xw), (Bp, it_g, 256), (Bp, it_g, 256)],
+                output_dtypes=[mx.bfloat16, mx.float16, mx.float16],
+            )
+            if use_tm2:
+                h_down = _get_nax_gu_tm2_kernel(gdict, n_g)(
+                    inputs=[mg_in, mg.trellis, mg.svh, mu_in, mu.trellis, mu.svh, md.suh, r_buf],
+                    template=[("N", n_g), ("IT", it_g), ("IT_DOWN", it_d), ("S", 1)],
+                    grid=(32 * 8 * (op_g // 4), Bp // 2, 1), threadgroup=(32 * 8, 1, 1),
+                    output_shapes=[(Bp, it_d, 256)], output_dtypes=[mx.float16],
+                )[0]
+                h_mlp = _get_nax_rotout_tm2_kernel(gdict, n_d)(
+                    inputs=[h_down, md.trellis, md.svh, r_buf],
+                    template=[("TO", mx.bfloat16), ("N", n_d), ("IT", it_d), ("OW", md.dout), ("S", 1)],
+                    grid=(32 * 4 * (op_d // 4), Bp // 2, 1), threadgroup=(32 * 4, 1, 1),
+                    output_shapes=[(1, R, md.dout)], output_dtypes=[mx.bfloat16],
+                )[0]
+            else:
+                h_down = _get_nax_gu_kernel(gdict, n_g)(
+                    inputs=[mg_in, mg.trellis, mg.svh, mu_in, mu.trellis, mu.svh, md.suh, r_buf],
+                    template=[("N", n_g), ("IT", it_g), ("IT_DOWN", it_d), ("S", 1)],
+                    grid=(32 * 8 * (op_g // 4), Bp, 1), threadgroup=(32 * 8, 1, 1),
+                    output_shapes=[(Bp, it_d, 256)], output_dtypes=[mx.float16],
+                )[0]
+                S_d = min(4 if op_d < 512 else 2, it_d)
+                h_mlp = _get_nax_rotout_kernel(gdict, n_d)(
+                    inputs=[h_down, md.trellis, md.svh, r_buf],
+                    template=[("TO", mx.bfloat16), ("N", n_d), ("IT", it_d), ("OW", md.dout), ("S", S_d)],
+                    grid=(32 * 4 * S_d * (op_d // 4), Bp, 1), threadgroup=(32 * 4 * S_d, 1, 1),
+                    output_shapes=[(1, R, md.dout)], output_dtypes=[mx.bfloat16],
+                )[0]
+        else:
+            res_mid, mg_in, mu_in = _get_aux_kernel(gdict, "nrn_pair_m3")(
+                inputs=[h, h_attn, layer.post_attention_layernorm.weight, layer.pre_feedforward_layernorm.weight, mg.suh, mu.suh, eps_mid, r_buf],
+                template=[("XW", xw)],
+                grid=(512, r_pad, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, R, xw), (r_pad, xw), (r_pad, xw)],
+                output_dtypes=[mx.bfloat16, mx.float16, mx.float16],
+            )
+            x_down = _get_stq_m3_gu_kernel(gdict, n_g)(
+                inputs=[mg_in, mg.trellis, mg.svh, mu_in, mu.trellis, mu.svh, md.suh, r_buf],
+                template=[("N", n_g), ("IT", it_g), ("OW", md.suh.size), ("MB", mb)],
+                grid=(32 * 8 * (op_g // 4), r_blks, 1), threadgroup=(32 * 8, 1, 1),
+                output_shapes=[(r_pad, md.suh.size)], output_dtypes=[mx.float16],
+            )[0]
+            S_d = min(2 if mb <= 2 else 1, it_d)
+            h_mlp = _get_stq_m3_v2_kernel(gdict, n_d)(
+                inputs=[x_down, md.trellis, md.svh, r_buf],
+                template=[("TO", mx.bfloat16), ("N", n_d), ("IT", it_d), ("OW", md.dout), ("MB", mb), ("S", S_d)],
+                grid=(32 * 4 * S_d * (op_d // 4), r_blks, 1), threadgroup=(32 * 4 * S_d, 1, 1),
+                output_shapes=[(1, R, md.dout)], output_dtypes=[mx.bfloat16],
+            )[0]
+
+        # 6. Fused post_feedforward_layernorm + residual (+ next layer input_layernorm + in4!)
+        if idx + 1 < n_layers:
+            nlay = layers[idx + 1]
+            na = nlay.self_attn
+            eps_end = _get_float2_buf(layer.post_feedforward_layernorm.eps, nlay.input_layernorm.eps)
+            if mode == "few":
+                h, nq, nk, nv, ng = _get_aux_kernel(gdict, "nrn_in4_few")(
+                    inputs=[res_mid, h_mlp, layer.post_feedforward_layernorm.weight, nlay.input_layernorm.weight,
+                            na.q_proj.suh, na.k_proj.suh, na.v_proj.suh, na.gate_proj.suh, eps_end],
+                    template=[("XW", xw)],
+                    grid=(512, 1, 1), threadgroup=(512, 1, 1),
+                    output_shapes=[(1, 1, xw), (1, xw), (1, xw), (1, xw), (1, xw)],
+                    output_dtypes=[mx.bfloat16, mx.float32, mx.float32, mx.float32, mx.float32],
+                )
+            elif mode == "nax":
+                h, nq, nk, nv, ng = _get_aux_kernel(gdict, "nrn_in4_nax")(
+                    inputs=[res_mid, h_mlp, layer.post_feedforward_layernorm.weight, nlay.input_layernorm.weight,
+                            na.q_proj.suh, na.k_proj.suh, na.v_proj.suh, na.gate_proj.suh, eps_end, r_buf],
+                    template=[("XW", xw), ("IT", it_h)],
+                    grid=(512, Bp * 16, 1), threadgroup=(512, 1, 1),
+                    output_shapes=[(1, R, xw), (Bp, it_h, 256), (Bp, it_h, 256), (Bp, it_h, 256), (Bp, it_h, 256)],
+                    output_dtypes=[mx.bfloat16, mx.float16, mx.float16, mx.float16, mx.float16],
+                )
+            else:
+                h, nq, nk, nv, ng = _get_aux_kernel(gdict, "nrn_in4_m3")(
+                    inputs=[res_mid, h_mlp, layer.post_feedforward_layernorm.weight, nlay.input_layernorm.weight,
+                            na.q_proj.suh, na.k_proj.suh, na.v_proj.suh, na.gate_proj.suh, eps_end, r_buf],
+                    template=[("XW", xw)],
+                    grid=(512, r_pad, 1), threadgroup=(512, 1, 1),
+                    output_shapes=[(1, R, xw), (r_pad, xw), (r_pad, xw), (r_pad, xw), (r_pad, xw)],
+                    output_dtypes=[mx.bfloat16, mx.float16, mx.float16, mx.float16, mx.float16],
+                )
+            qkvg_in = (nq, nk, nv, ng)
+        else:
+            eps_last = _get_float2_buf(layer.post_feedforward_layernorm.eps, 0.0)
+            h = _get_aux_kernel(gdict, "norm_res_add")(
+                inputs=[res_mid, h_mlp, layer.post_feedforward_layernorm.weight, eps_last],
+                template=[("XW", xw)],
+                grid=(512, R, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, R, xw)], output_dtypes=[mx.bfloat16],
+            )[0]
+
+        if idx in tap_set:
+            tapped.append(h)
+
+    return h, tapped
 
 
 class _PrebakedRMSNorm(nn.Module):
@@ -2862,6 +4058,8 @@ def install_muse_model_fusions(model, trellis_cls):
                 baked.append(w1)
     if baked:
         mx.eval(*baked)
+    m._wc_trellis_cls = trellis_cls
+    m._wc_fused_layers = True
 
     # 2. Patch pinned MLP.__call__ to use fused_trellis_mlp
     from mlx_lm.models.muse_glimmer import MLP as _MuseMLP, Attention as _MuseAttn, scaled_dot_product_attention as _mlx_sdpa
@@ -2884,7 +4082,7 @@ def install_muse_model_fusions(model, trellis_cls):
         _MuseMLP.__call__ = _fused_mlp_call
         _MuseMLP._wc_fused_installed = True
 
-    # 3. Patch Attention.__call__ to fuse `out * sigmoid(gate_proj(x))` directly into `o_proj`
+    # 3. Patch Attention.__call__ to fuse QK-norm+RoPE+transpose & zero-copy SDPA -> gated o_proj
     if not getattr(_MuseAttn, "_wc_fused_installed", False):
         _orig_attn_call = _MuseAttn.__call__
 
@@ -2893,6 +4091,17 @@ def install_muse_model_fusions(model, trellis_cls):
                 return _orig_attn_call(self, x, mask, cache)
             B, L, _ = x.shape
             q, k, v, gate = fused_trellis_qkvg(gdict, trellis_cls, self, x)
+            if B == 1 and self.head_dim == 128 and q.dtype == mx.bfloat16:
+                offset = cache.offset if cache is not None else 0
+                rope_base = getattr(self.rope, "base", 500000.0) if self.use_rope else 500000.0
+                q, k, v = fused_qk_norm_rope_t(
+                    gdict, q, k, v, self.n_heads, self.n_kv_heads,
+                    self.eps, self.qk_scale_factor, self.use_rope, rope_base, offset,
+                )
+                if cache is not None:
+                    k, v = cache.update_and_fetch(k, v)
+                out = _mlx_sdpa(q, k, v, cache=cache, scale=self.scale, mask=mask)
+                return fused_trellis_gated_oproj_t(gdict, trellis_cls, self.o_proj, out, gate)
             q = q.reshape(B, L, self.n_heads, self.head_dim)
             k = k.reshape(B, L, self.n_kv_heads, self.head_dim)
             v = v.reshape(B, L, self.n_kv_heads, self.head_dim)
@@ -2935,11 +4144,16 @@ def warmup_muse_trellis_shaders(model, trellis_cls, warmup_rows=(1, 16, 32)):
     din = attn0.q_proj.din
     odin = attn0.o_proj.din
     gp, up, dp = mlp0.gate_proj, mlp0.up_proj, mlp0.down_proj
+    w0 = lay0.input_layernorm.weight
+    eps0 = _get_float2_buf(1e-8, 1e-5)
     for r in warmup_rows:
         xr = mx.zeros((1, r, din), dtype=mx.bfloat16)
         xo = mx.zeros((1, r, odin), dtype=mx.bfloat16)
+        xo4 = mx.zeros((1, attn0.n_heads, r, attn0.head_dim), dtype=mx.bfloat16)
         q, k, v, g = fused_trellis_qkvg(gdict, trellis_cls, attn0, xr)
-        o = fused_trellis_gated_oproj(gdict, trellis_cls, attn0.o_proj, xo, xo)
+        qt, kt, vt = fused_qk_norm_rope_t(gdict, q, k, v, attn0.n_heads, attn0.n_kv_heads, attn0.eps, attn0.qk_scale_factor, True, 500000.0, 0)
+        qt0, _, _ = fused_qk_norm_rope_t(gdict, q, k, v, attn0.n_heads, attn0.n_kv_heads, attn0.eps, attn0.qk_scale_factor, False, 500000.0, 0)
+        o = fused_trellis_gated_oproj_t(gdict, trellis_cls, attn0.o_proj, xo4, xo)
         y = fused_trellis_mlp(
             gdict, trellis_cls, xr,
             gp.trellis, gp.suh, gp.svh,
@@ -2947,7 +4161,30 @@ def warmup_muse_trellis_shaders(model, trellis_cls, warmup_rows=(1, 16, 32)):
             dp.trellis, dp.suh, dp.svh,
             dp.dout,
         )
-        mx.eval(q, k, v, g, o, y)
+        nra = _get_aux_kernel(gdict, "norm_res_add")(
+            inputs=[xr, xr, w0, eps0], template=[("XW", din)],
+            grid=(512, r, 1), threadgroup=(512, 1, 1),
+            output_shapes=[(1, r, din)], output_dtypes=[mx.bfloat16],
+        )[0]
+        if r == 1:
+            e1 = _get_aux_kernel(gdict, "norm_in4_few")(inputs=[xr, w0, attn0.q_proj.suh, attn0.k_proj.suh, attn0.v_proj.suh, attn0.gate_proj.suh, eps0], template=[("XW", din)], grid=(512, 1, 1), threadgroup=(512, 1, 1), output_shapes=[(1, din)]*4, output_dtypes=[mx.float32]*4)
+            e2 = _get_aux_kernel(gdict, "nrn_pair_few")(inputs=[xr, xr, w0, w0, gp.suh, up.suh, eps0], template=[("XW", din)], grid=(512, 1, 1), threadgroup=(512, 1, 1), output_shapes=[(1, 1, din), (1, din), (1, din)], output_dtypes=[mx.bfloat16, mx.float32, mx.float32])
+            e3 = _get_aux_kernel(gdict, "nrn_in4_few")(inputs=[xr, xr, w0, w0, attn0.q_proj.suh, attn0.k_proj.suh, attn0.v_proj.suh, attn0.gate_proj.suh, eps0], template=[("XW", din)], grid=(512, 1, 1), threadgroup=(512, 1, 1), output_shapes=[(1, 1, din), (1, din), (1, din), (1, din), (1, din)], output_dtypes=[mx.bfloat16, mx.float32, mx.float32, mx.float32, mx.float32])
+        elif trellis_cls.path == "fast":
+            Bp = ((r + 15) // 16 + 1) // 2 * 2 if r > 16 else 1
+            it_h = din // 16
+            rb = _get_r_buf(r)
+            e1 = _get_aux_kernel(gdict, "norm_in4_nax")(inputs=[xr, w0, attn0.q_proj.suh, attn0.k_proj.suh, attn0.v_proj.suh, attn0.gate_proj.suh, eps0, rb], template=[("XW", din), ("IT", it_h)], grid=(512, Bp*16, 1), threadgroup=(512, 1, 1), output_shapes=[(Bp, it_h, 256)]*4, output_dtypes=[mx.float16]*4)
+            e2 = _get_aux_kernel(gdict, "nrn_pair_nax")(inputs=[xr, xr, w0, w0, gp.suh, up.suh, eps0, rb], template=[("XW", din), ("IT", it_h)], grid=(512, Bp*16, 1), threadgroup=(512, 1, 1), output_shapes=[(1, r, din), (Bp, it_h, 256), (Bp, it_h, 256)], output_dtypes=[mx.bfloat16, mx.float16, mx.float16])
+            e3 = _get_aux_kernel(gdict, "nrn_in4_nax")(inputs=[xr, xr, w0, w0, attn0.q_proj.suh, attn0.k_proj.suh, attn0.v_proj.suh, attn0.gate_proj.suh, eps0, rb], template=[("XW", din), ("IT", it_h)], grid=(512, Bp*16, 1), threadgroup=(512, 1, 1), output_shapes=[(1, r, din), (Bp, it_h, 256), (Bp, it_h, 256), (Bp, it_h, 256), (Bp, it_h, 256)], output_dtypes=[mx.bfloat16, mx.float16, mx.float16, mx.float16, mx.float16])
+        else:
+            mb = min(4, max(1, (r + 7) // 8))
+            rp = ((r + 8 * mb - 1) // (8 * mb)) * 8 * mb
+            rb = _get_r_buf(r)
+            e1 = _get_aux_kernel(gdict, "norm_in4_m3")(inputs=[xr, w0, attn0.q_proj.suh, attn0.k_proj.suh, attn0.v_proj.suh, attn0.gate_proj.suh, eps0, rb], template=[("XW", din)], grid=(512, rp, 1), threadgroup=(512, 1, 1), output_shapes=[(rp, din)]*4, output_dtypes=[mx.float16]*4)
+            e2 = _get_aux_kernel(gdict, "nrn_pair_m3")(inputs=[xr, xr, w0, w0, gp.suh, up.suh, eps0, rb], template=[("XW", din)], grid=(512, rp, 1), threadgroup=(512, 1, 1), output_shapes=[(1, r, din), (rp, din), (rp, din)], output_dtypes=[mx.bfloat16, mx.float16, mx.float16])
+            e3 = _get_aux_kernel(gdict, "nrn_in4_m3")(inputs=[xr, xr, w0, w0, attn0.q_proj.suh, attn0.k_proj.suh, attn0.v_proj.suh, attn0.gate_proj.suh, eps0, rb], template=[("XW", din)], grid=(512, rp, 1), threadgroup=(512, 1, 1), output_shapes=[(1, r, din), (rp, din), (rp, din), (rp, din), (rp, din)], output_dtypes=[mx.bfloat16, mx.float16, mx.float16, mx.float16, mx.float16])
+        mx.eval(q, k, v, g, qt, kt, vt, qt0, o, y, nra, *e1, *e2, *e3)
     mx.clear_cache()
 
 

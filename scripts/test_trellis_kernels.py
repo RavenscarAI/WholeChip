@@ -196,6 +196,103 @@ def main():
     checks += 1
     print(f"[PASS] _PrebakedRMSNorm bit-exact match (cos={cnorm:.6f})")
 
+    # 7. Fused QK-norm + qk_scale + transpose + NeoX RoPE & zero-copy gated o_proj_t
+    rope_ref = nn.RoPE(128, traditional=False, base=500000.0)
+    for L_test in (1, 16, 35):
+        q_raw = mx.random.normal((1, L_test, 4096), dtype=mx.bfloat16)
+        k_raw = mx.random.normal((1, L_test, 256), dtype=mx.bfloat16)
+        v_raw = mx.random.normal((1, L_test, 256), dtype=mx.bfloat16)
+        for use_r in (True, False):
+            qr = mx.fast.rms_norm(q_raw.reshape(1, L_test, 32, 128), None, 1e-5) * 3.87
+            kr = mx.fast.rms_norm(k_raw.reshape(1, L_test, 2, 128), None, 1e-5)
+            qr, kr, vr = qr.transpose(0, 2, 1, 3), kr.transpose(0, 2, 1, 3), v_raw.reshape(1, L_test, 2, 128).transpose(0, 2, 1, 3)
+            if use_r:
+                qr, kr = rope_ref(qr, offset=173), rope_ref(kr, offset=173)
+            qf, kf, vf = tk.fused_qk_norm_rope_t(gdict, q_raw, k_raw, v_raw, 32, 2, 1e-5, 3.87, use_r, 500000.0, 173)
+            mx.eval(qr, kr, vr, qf, kf, vf)
+            assert _cosine(qr, qf) >= 0.99999 and _cosine(kr, kf) >= 0.99999 and _max_abs_err(vr, vf) == 0.0
+            checks += 1
+        # Zero-copy [1, 32, L, 128] gated o_proj_t vs fused_trellis_gated_oproj
+        out_4d = mx.random.normal((1, 32, L_test, 128), dtype=mx.bfloat16)
+        gate_3d = mx.random.normal((1, L_test, 4096), dtype=mx.bfloat16)
+        for path in paths:
+            cls.path = path
+            o_std = tk.fused_trellis_gated_oproj(gdict, cls, o_p, out_4d.transpose(0, 2, 1, 3).reshape(1, L_test, 4096), gate_3d)
+            o_zc = tk.fused_trellis_gated_oproj_t(gdict, cls, o_p, out_4d, gate_3d)
+            mx.eval(o_std, o_zc)
+            assert _cosine(o_std, o_zc) >= 0.999999 and _max_abs_err(o_std, o_zc) == 0.0
+            checks += 1
+
+    # 8. Fused inter/intra-layer norm+residual+norm+FWHT kernels (few, nax, m3)
+    w_post = (1.0 + mx.random.normal((6656,), dtype=mx.bfloat16) * 0.1).astype(mx.bfloat16)
+    w_pre  = (1.0 + mx.random.normal((6656,), dtype=mx.bfloat16) * 0.1).astype(mx.bfloat16)
+    eps_b = tk._get_float2_buf(1e-8, 1e-5)
+    for R_test in (1, 16, 35):
+        res_in = mx.random.normal((1, R_test, 6656), dtype=mx.bfloat16)
+        h_in   = mx.random.normal((1, R_test, 6656), dtype=mx.bfloat16)
+        ref_res = res_in + mx.fast.rms_norm(h_in, w_post, 1e-8)
+        ref_pre = mx.fast.rms_norm(ref_res, w_pre, 1e-5)
+        nra_out = tk._get_aux_kernel(gdict, "norm_res_add")(
+            inputs=[res_in, h_in, w_post, eps_b], template=[("XW", 6656)],
+            grid=(512, R_test, 1), threadgroup=(512, 1, 1),
+            output_shapes=[(1, R_test, 6656)], output_dtypes=[mx.bfloat16],
+        )[0]
+        mx.eval(ref_res, ref_pre, nra_out)
+        assert _cosine(ref_res, nra_out) >= 0.999995
+        checks += 1
+        if R_test == 1:
+            r_out, xg, xu = tk._get_aux_kernel(gdict, "nrn_pair_few")(
+                inputs=[res_in, h_in, w_post, w_pre, gate.suh, up.suh, eps_b], template=[("XW", 6656)],
+                grid=(512, 1, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, 1, 6656), (1, 6656), (1, 6656)], output_dtypes=[mx.bfloat16, mx.float32, mx.float32],
+            )
+            xg_r, xu_r = tk._get_aux_kernel(gdict, "few_in_pair")(
+                inputs=[ref_pre.reshape(1, 6656), gate.suh, up.suh], template=[("TI", mx.bfloat16), ("XW", 6656), ("OW", 6656)],
+                grid=(32 * 52, 1, 1), threadgroup=(32, 1, 1), output_shapes=[(1, 6656), (1, 6656)], output_dtypes=[mx.float32, mx.float32],
+            )
+            mx.eval(r_out, xg, xu, xg_r, xu_r)
+            assert _cosine(ref_res, r_out) >= 0.999995 and _cosine(xg_r, xg) >= 0.99999 and _cosine(xu_r, xu) >= 0.99999
+            r4, xq, xk, xv, xgt = tk._get_aux_kernel(gdict, "nrn_in4_few")(
+                inputs=[res_in, h_in, w_post, w_pre, q_p.suh, k_p.suh, v_p.suh, g_p.suh, eps_b], template=[("XW", 6656)],
+                grid=(512, 1, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, 1, 6656)] + [(1, 6656)] * 4, output_dtypes=[mx.bfloat16] + [mx.float32] * 4,
+            )
+            xq_r, xk_r, xv_r, xgt_r = tk._get_aux_kernel(gdict, "few_in4")(
+                inputs=[ref_pre.reshape(1, 6656), q_p.suh, k_p.suh, v_p.suh, g_p.suh], template=[("TI", mx.bfloat16), ("XW", 6656), ("OW", 6656)],
+                grid=(32 * 52, 1, 1), threadgroup=(32, 1, 1), output_shapes=[(1, 6656)] * 4, output_dtypes=[mx.float32] * 4,
+            )
+            mx.eval(r4, xq, xk, xv, xgt, xq_r, xk_r, xv_r, xgt_r)
+            assert _cosine(ref_res, r4) >= 0.999995 and _cosine(xq_r, xq) >= 0.99999 and _cosine(xgt_r, xgt) >= 0.99999
+            checks += 2
+        else:
+            rb = tk._get_r_buf(R_test)
+            Bp = ((R_test + 15) // 16 + 1) // 2 * 2 if R_test > 16 else 1
+            r_out, hg, hu = tk._get_aux_kernel(gdict, "nrn_pair_nax")(
+                inputs=[res_in, h_in, w_post, w_pre, gate.suh, up.suh, eps_b, rb], template=[("XW", 6656), ("IT", 416)],
+                grid=(512, Bp * 16, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, R_test, 6656), (Bp, 416, 256), (Bp, 416, 256)], output_dtypes=[mx.bfloat16, mx.float16, mx.float16],
+            )
+            hg_r, hu_r = tk._get_aux_kernel(gdict, "nax_in_pair")(
+                inputs=[ref_pre.reshape(R_test, 6656), gate.suh, up.suh, rb], template=[("TI", mx.bfloat16), ("XW", 6656), ("IT", 416)],
+                grid=(32 * 52, Bp * 16, 1), threadgroup=(32, 1, 1),
+                output_shapes=[(Bp, 416, 256), (Bp, 416, 256)], output_dtypes=[mx.float16, mx.float16],
+            )
+            r4, hq, hk, hv, hgt = tk._get_aux_kernel(gdict, "nrn_in4_nax")(
+                inputs=[res_in, h_in, w_post, w_pre, q_p.suh, k_p.suh, v_p.suh, g_p.suh, eps_b, rb], template=[("XW", 6656), ("IT", 416)],
+                grid=(512, Bp * 16, 1), threadgroup=(512, 1, 1),
+                output_shapes=[(1, R_test, 6656)] + [(Bp, 416, 256)] * 4, output_dtypes=[mx.bfloat16] + [mx.float16] * 4,
+            )
+            hq_r, hk_r, hv_r, hgt_r = tk._get_aux_kernel(gdict, "nax_in4")(
+                inputs=[ref_pre.reshape(R_test, 6656), q_p.suh, k_p.suh, v_p.suh, g_p.suh, rb], template=[("TI", mx.bfloat16), ("XW", 6656), ("IT", 416)],
+                grid=(32 * 52, Bp * 16, 1), threadgroup=(32, 1, 1),
+                output_shapes=[(Bp, 416, 256)] * 4, output_dtypes=[mx.float16] * 4,
+            )
+            mx.eval(r_out, hg, hu, hg_r, hu_r, r4, hq, hk, hv, hgt, hq_r, hk_r, hv_r, hgt_r)
+            assert _cosine(ref_res, r_out) >= 0.999995 and _cosine(hg_r, hg) >= 0.99999 and _cosine(hu_r, hu) >= 0.99999
+            assert _cosine(ref_res, r4) >= 0.999995 and _cosine(hq_r, hq) >= 0.99999 and _cosine(hgt_r, hgt) >= 0.99999
+            checks += 2
+    print(f"[PASS] Fused QK-norm+RoPE, zero-copy gated o_proj_t, and NRN+FWHT layer boundary kernels")
+
     print(f"\nALL {checks}/{checks} trellis_kernels.py parity checks PASSED on L{L} ({mx.device_info().get('architecture', 'unknown')})!")
 
 
