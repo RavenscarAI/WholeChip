@@ -1893,6 +1893,7 @@ def _get_nax_rotout_tm2_kernel(gdict: dict, n: int):
         const uint op = ob * 4 + q;
         const uint k0 = threadgroup_position_in_grid.y * 2;
         const uint R  = r_buf[0];
+        const bool has_k1 = ((k0 + 1) * 16 < R);
 
         const uint i0 = (sp * IT) / S;
         const uint i1 = ((sp + 1) * IT) / S;
@@ -1929,7 +1930,7 @@ def _get_nax_rotout_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[0], b = xt0[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[0], b = xt1[1];
+            if (has_k1) { const half4 a = xt1[0], b = xt1[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
 
@@ -1939,7 +1940,7 @@ def _get_nax_rotout_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[64], b = xt0[65];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[64], b = xt1[65];
+            if (has_k1) { const half4 a = xt1[64], b = xt1[65];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
         }
@@ -1953,7 +1954,7 @@ def _get_nax_rotout_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[0], b = xt0[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[0], b = xt1[1];
+            if (has_k1) { const half4 a = xt1[0], b = xt1[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
         }
@@ -1987,30 +1988,32 @@ def _get_nax_rotout_tm2_kernel(gdict: dict, n: int):
                         else for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(acc[j]);
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (has_k1 || !(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        for (uint e = 0; e < 2; e++) {
-            for (uint hh = 0; hh < 2; hh++) {
-                if ((fm >> 2) == hh) {
-                    threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
-                    #pragma clang loop unroll(full)
-                    for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg < 4) {
-                    const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
-                    if (rGlobal < R) {
-                        float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
-                        for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
-                        fwht128(acc, L);
-                        acc *= sv;
-                        device TO* yOut = out + rGlobal * OW + bCol;
-                        if (bCol + 3 < OW) *(device vec<TO, 4>*)yOut = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
-                        else for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(acc[j]);
+        if (has_k1) {
+            for (uint e = 0; e < 2; e++) {
+                for (uint hh = 0; hh < 2; hh++) {
+                    if ((fm >> 2) == hh) {
+                        threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
                     }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg < 4) {
+                        const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
+                        if (rGlobal < R) {
+                            float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                            for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                            fwht128(acc, L);
+                            acc *= sv;
+                            device TO* yOut = out + rGlobal * OW + bCol;
+                            if (bCol + 3 < OW) *(device vec<TO, 4>*)yOut = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+                            else for (uint j = 0; j < 4; j++) if (bCol + j < OW) yOut[j] = TO(acc[j]);
+                        }
+                    }
+                    if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         """
@@ -2195,6 +2198,7 @@ def _get_nax_gu_tm2_kernel(gdict: dict, n: int):
         const uint op = ob * 4 + q;
         const uint k0 = threadgroup_position_in_grid.y * 2;
         const uint R  = r_buf[0];
+        const bool has_k1 = ((k0 + 1) * 16 < R);
 
         const uint i0 = (sp * IT) / S;
         const uint i1 = ((sp + 1) * IT) / S;
@@ -2231,7 +2235,7 @@ def _get_nax_gu_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[0], b = xt0[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[0], b = xt1[1];
+            if (has_k1) { const half4 a = xt1[0], b = xt1[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
 
@@ -2241,7 +2245,7 @@ def _get_nax_gu_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[64], b = xt0[65];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[64], b = xt1[65];
+            if (has_k1) { const half4 a = xt1[64], b = xt1[65];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
         }
@@ -2255,7 +2259,7 @@ def _get_nax_gu_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[0], b = xt0[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[0], b = xt1[1];
+            if (has_k1) { const half4 a = xt1[0], b = xt1[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
         }
@@ -2300,41 +2304,43 @@ def _get_nax_gu_tm2_kernel(gdict: dict, n: int):
                         *(device half2*)(hdown + base_d + Ld * 8 + hi_d * 4 + (p / 8) * 2) = half2(half(v_d[2 * h]), half(v_d[2 * h + 1]));
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (has_k1 || !(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        for (uint e = 0; e < 2; e++) {
-            for (uint hh = 0; hh < 2; hh++) {
-                if ((fm >> 2) == hh) {
-                    threadgroup float* y = red + (is_up * S + sp) * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
-                    #pragma clang loop unroll(full)
-                    for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg < 4) {
-                    const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
-                    float4 v_d = 0;
-                    if (rGlobal < R) {
-                        float4 ag = *(threadgroup float4*)(red + sg * 128 + L * 4);
-                        float4 au = *(threadgroup float4*)(red + S * 512 + sg * 128 + L * 4);
-                        for (uint s = 1; s < S; s++) {
-                            ag += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
-                            au += *(threadgroup float4*)(red + (S + s) * 512 + sg * 128 + L * 4);
+        if (has_k1) {
+            for (uint e = 0; e < 2; e++) {
+                for (uint hh = 0; hh < 2; hh++) {
+                    if ((fm >> 2) == hh) {
+                        threadgroup float* y = red + (is_up * S + sp) * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg < 4) {
+                        const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
+                        float4 v_d = 0;
+                        if (rGlobal < R) {
+                            float4 ag = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                            float4 au = *(threadgroup float4*)(red + S * 512 + sg * 128 + L * 4);
+                            for (uint s = 1; s < S; s++) {
+                                ag += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                                au += *(threadgroup float4*)(red + (S + s) * 512 + sg * 128 + L * 4);
+                            }
+                            fwht128(ag, L); fwht128(au, L);
+                            ag = float4(bfloat4(ag * svg)); au = float4(bfloat4(au * svu));
+                            float4 sw = float4(bfloat4((ag / (1.0f + exp(-ag))) * au));
+                            v_d = sw * sd; fwht128(v_d, L);
                         }
-                        fwht128(ag, L); fwht128(au, L);
-                        ag = float4(bfloat4(ag * svg)); au = float4(bfloat4(au * svu));
-                        float4 sw = float4(bfloat4((ag / (1.0f + exp(-ag))) * au));
-                        v_d = sw * sd; fwht128(v_d, L);
+                        const uint fm_d = hh * 4 + sg, hi_d = e, base_d = ((k0 + 1) * IT_DOWN + tile_d) * 256;
+                        #pragma clang loop unroll(full)
+                        for (uint h = 0; h < 2; h++) {
+                            const uint p = q_d + 2 * h, gd = (p % 8) / 2;
+                            const uint Ld = ((fm_d & 4) << 2) | ((gd & 2) << 2) | ((fm_d & 3) << 1) | (gd & 1);
+                            *(device half2*)(hdown + base_d + Ld * 8 + hi_d * 4 + (p / 8) * 2) = half2(half(v_d[2 * h]), half(v_d[2 * h + 1]));
+                        }
                     }
-                    const uint fm_d = hh * 4 + sg, hi_d = e, base_d = ((k0 + 1) * IT_DOWN + tile_d) * 256;
-                    #pragma clang loop unroll(full)
-                    for (uint h = 0; h < 2; h++) {
-                        const uint p = q_d + 2 * h, gd = (p % 8) / 2;
-                        const uint Ld = ((fm_d & 4) << 2) | ((gd & 2) << 2) | ((fm_d & 3) << 1) | (gd & 1);
-                        *(device half2*)(hdown + base_d + Ld * 8 + hi_d * 4 + (p / 8) * 2) = half2(half(v_d[2 * h]), half(v_d[2 * h + 1]));
-                    }
+                    if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         """
@@ -2507,6 +2513,7 @@ def _get_nax_qkvg_tm2_kernel(gdict: dict, n: int):
         const uint ob_all = threadgroup_position_in_grid.x;
         const uint k0 = threadgroup_position_in_grid.y * 2;
         const uint R  = r_buf[0];
+        const bool has_k1 = ((k0 + 1) * 16 < R);
 
         const device half* x_in;
         const device uint* t_in;
@@ -2558,7 +2565,7 @@ def _get_nax_qkvg_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[0], b = xt0[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[0], b = xt1[1];
+            if (has_k1) { const half4 a = xt1[0], b = xt1[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
 
@@ -2568,7 +2575,7 @@ def _get_nax_qkvg_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[64], b = xt0[65];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[64], b = xt1[65];
+            if (has_k1) { const half4 a = xt1[64], b = xt1[65];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
         }
@@ -2582,7 +2589,7 @@ def _get_nax_qkvg_tm2_kernel(gdict: dict, n: int):
             { const half4 a = xt0[0], b = xt0[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc0); }
-            { const half4 a = xt1[0], b = xt1[1];
+            if (has_k1) { const half4 a = xt1[0], b = xt1[1];
               #pragma clang loop unroll(full)
               for (uint e = 0; e < 4; e++) { ca[e] = a[e]; ca[4 + e] = b[e]; } g.run(ca, cb, cc1); }
         }
@@ -2611,28 +2618,30 @@ def _get_nax_qkvg_tm2_kernel(gdict: dict, n: int):
                         *(device vec<TO, 4>*)(y_out + rGlobal * OW + bCol) = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (has_k1 || !(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        for (uint e = 0; e < 2; e++) {
-            for (uint hh = 0; hh < 2; hh++) {
-                if ((fm >> 2) == hh) {
-                    threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
-                    #pragma clang loop unroll(full)
-                    for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg < 4) {
-                    const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
-                    if (rGlobal < R) {
-                        float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
-                        for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
-                        fwht128(acc, L);
-                        acc *= sv;
-                        *(device vec<TO, 4>*)(y_out + rGlobal * OW + bCol) = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+        if (has_k1) {
+            for (uint e = 0; e < 2; e++) {
+                for (uint hh = 0; hh < 2; hh++) {
+                    if ((fm >> 2) == hh) {
+                        threadgroup float* y = red + sp * 512 + (fm & 3u) * 128 + q * 32 + fn * 4;
+                        #pragma clang loop unroll(full)
+                        for (uint j = 0; j < 4; j++) { y[j] = cc1[4 * e + j]; y[16 + j] = cc1[8 + 4 * e + j]; }
                     }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg < 4) {
+                        const uint rGlobal = (k0 + 1) * 16 + e * 8 + hh * 4 + sg;
+                        if (rGlobal < R) {
+                            float4 acc = *(threadgroup float4*)(red + sg * 128 + L * 4);
+                            for (uint s = 1; s < S; s++) acc += *(threadgroup float4*)(red + s * 512 + sg * 128 + L * 4);
+                            fwht128(acc, L);
+                            acc *= sv;
+                            *(device vec<TO, 4>*)(y_out + rGlobal * OW + bCol) = vec<TO, 4>(TO(acc.x), TO(acc.y), TO(acc.z), TO(acc.w));
+                        }
+                    }
+                    if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                if (!(e == 1 && hh == 1)) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         """
