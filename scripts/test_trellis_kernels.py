@@ -293,6 +293,142 @@ def main():
             checks += 2
     print(f"[PASS] Fused QK-norm+RoPE, zero-copy gated o_proj_t, and NRN+FWHT layer boundary kernels")
 
+    # 9. Serving & DFlash-2 primitives (Commit 3): _FastRotatingKVCache, GDConv+Res, merged Q3/Q4 projections, Q3 GEMV+Argmax, DynTree16
+    from mlx_lm.models.cache import KVCache, RotatingKVCache
+
+    # 9a. _FastRotatingKVCache vs stock RotatingKVCache (prefill, multi-token, trim, chunk-grow, S=1, wrap-around)
+    c_ref = RotatingKVCache(max_size=300, keep=0)
+    c_fast = mgc._FastRotatingKVCache(max_size=300, keep=0)
+    for step_s, trim_n in [(170, 0), (16, 10), (16, 5), (90, 0), (1, 0), (16, 0), (30, 0), (1, 0)]:
+        kk = mx.random.normal((1, 2, step_s, 128), dtype=mx.bfloat16)
+        vv = mx.random.normal((1, 2, step_s, 128), dtype=mx.bfloat16)
+        kr, vr = c_ref.update_and_fetch(kk, vv)
+        kf, vf = c_fast.update_and_fetch(kk, vv)
+        mx.eval(kr, vr, kf, vf)
+        assert c_ref.offset == c_fast.offset and kr.shape == kf.shape
+        assert _max_abs_err(kr, kf) == 0.0 and _max_abs_err(vr, vf) == 0.0
+        if trim_n > 0:
+            c_ref.trim(trim_n)
+            c_fast.trim(trim_n)
+    checks += 1
+
+    # 9b. _compact_kv_cache_tail on both KVCache and _FastRotatingKVCache
+    for cache_cls in (lambda: KVCache(), lambda: mgc._FastRotatingKVCache(max_size=512, keep=0)):
+        c_t = cache_cls()
+        k0 = mx.random.normal((1, 2, 20, 128), dtype=mx.bfloat16)
+        v0 = mx.random.normal((1, 2, 20, 128), dtype=mx.bfloat16)
+        c_t.update_and_fetch(k0, v0)
+        k16 = mx.random.normal((1, 2, 16, 128), dtype=mx.bfloat16)
+        v16 = mx.random.normal((1, 2, 16, 128), dtype=mx.bfloat16)
+        c_t.update_and_fetch(k16, v16)
+        kept = [0, 5, 9, 14]
+        idx_mx = mx.array(kept, dtype=mx.int32)
+        mgc._compact_kv_cache_tail(c_t, 16, idx_mx, len(kept))
+        k_next = mx.random.normal((1, 2, 4, 128), dtype=mx.bfloat16)
+        v_next = mx.random.normal((1, 2, 4, 128), dtype=mx.bfloat16)
+        kf, vf = c_t.update_and_fetch(k_next, v_next)
+        k_exp = mx.concatenate([k0, k16[:, :, idx_mx, :], k_next], axis=2)
+        v_exp = mx.concatenate([v0, v16[:, :, idx_mx, :], v_next], axis=2)
+        mx.eval(kf, vf, k_exp, v_exp)
+        assert c_t.offset == 28 and _max_abs_err(kf, k_exp) == 0.0 and _max_abs_err(vf, v_exp) == 0.0
+        checks += 1
+
+    # 9c. Fused GDConv stage-1 + residual add bit-exact parity
+    gdc = mgc.GroupedDynamicCausalConv(512, kernel_size=2, group_size=16)
+    gdc.base_kernel = mx.random.normal((2, 2, 512), dtype=mx.bfloat16) * 0.1
+    gdc._ensure_base_bf16()
+    for L_g in (1, 8, 16):
+        h_g = mx.random.normal((1, L_g, 512), dtype=mx.bfloat16)
+        r_g = mx.random.normal((1, L_g, 512), dtype=mx.bfloat16)
+        d_g = mx.random.normal((1, L_g, 2 * 2 * (512 // 16)), dtype=mx.bfloat16) * 0.1
+        ref_g = r_g + gdc.finish(h_g, d_g)
+        fus_g = gdc.finish_add(h_g, d_g, r_g)
+        mx.eval(ref_g, fus_g)
+        assert _max_abs_err(ref_g, fus_g) == 0.0, f"GDConv finish_add mismatch L={L_g}"
+        checks += 1
+
+    # 9d. DFlash2MLP.merge_gate_up() and DFlash2Attention.merge_kv() parity (Q3 & Q4)
+    for bits in (3, 4):
+        dcfg = {
+            "hidden_size": 512, "intermediate_size": 1024, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-5,
+            "sliding_window": 256, "rope_parameters": {"rope_theta": 500000.0},
+        }
+        mlp_test = mgc.DFlash2MLP(dcfg)
+        nn.quantize(mlp_test, group_size=64, bits=bits)
+        x_m = mx.random.normal((1, 8, 512), dtype=mx.bfloat16)
+        y_m_ref = mlp_test(x_m)
+        mx.eval(y_m_ref)
+        assert mlp_test.merge_gate_up()
+        y_m_fus = mlp_test(x_m)
+        mx.eval(y_m_fus)
+        assert _cosine(y_m_ref, y_m_fus) >= 0.99999
+        checks += 1
+
+        attn_test = mgc.DFlash2Attention(dcfg)
+        nn.quantize(attn_test, group_size=64, bits=bits)
+        ctx_m = mx.random.normal((1, 6, 512), dtype=mx.bfloat16)
+        y_a_ref = attn_test(x_m, ctx_m, None)
+        mx.eval(y_a_ref)
+        assert attn_test.merge_kv()
+        y_a_fus = attn_test(x_m, ctx_m, None)
+        mx.eval(y_a_fus)
+        assert _cosine(y_a_ref, y_a_fus) >= 0.99999
+        checks += 1
+
+    # 9e. Fused M=1 Q3_64 lm_head GEMV+Argmax exact parity vs mx.argmax(QuantizedLinear)
+    ql_lm = nn.QuantizedLinear(6656, 8192, bias=False, group_size=64, bits=3)
+    mx.eval(ql_lm.parameters())
+    for _ in range(10):
+        x_lm = mx.random.normal((1, 6656), dtype=mx.bfloat16)
+        ref_am = int(mx.argmax(ql_lm(x_lm)[0]).item())
+        fus_am = int(mgc._fast_q3_lm_head_argmax_m1(x_lm[0], ql_lm).item())
+        assert ref_am == fus_am, f"Q3_64 GEMV+Argmax mismatch: ref={ref_am} fus={fus_am}"
+    checks += 1
+
+    # 9f. 1-Pass Calibrated Dynamic Best-First Tree-16 invariants + calibrated branching behavior
+    sel_t = mgc.CandidateSelector(vocab_size=256, hidden_size=64, rank=32, top_k=16)
+    sel_t.predecessor_codebook.weight = mx.zeros((256, 32), dtype=mx.bfloat16)
+    sel_t.successor_codebook.weight = mx.zeros((256, 32), dtype=mx.bfloat16)
+    sel_t.hidden_projection.weight = mx.zeros((32, 64), dtype=mx.bfloat16)
+    mx.eval(sel_t.parameters())
+    h_t = mx.zeros((7, 64), dtype=mx.bfloat16)
+    # Uncertain root (gap = 2.0 raw -> 0.39 nats after 0.196 scale) should branch at root!
+    l_unc = mx.full((7, 256), -50.0, dtype=mx.bfloat16)
+    l_unc[0, 10] = mx.array(20.0, dtype=mx.bfloat16)
+    l_unc[0, 20] = mx.array(18.0, dtype=mx.bfloat16)
+    l_unc[0, 30] = mx.array(17.0, dtype=mx.bfloat16)
+    for d_i in range(1, 7):
+        l_unc[d_i, 40 + d_i] = mx.array(20.0, dtype=mx.bfloat16)
+        l_unc[d_i, 60 + d_i] = mx.array(15.0, dtype=mx.bfloat16)
+    nodes_m, parents_m, depths_m, mask_m = sel_t.select_dyn_tree16_async(7, h_t, l_unc, logit_scale=0.196116135)
+    mx.eval(nodes_m, parents_m, depths_m, mask_m)
+    nodes_l = [int(x) for x in nodes_m.tolist()]
+    parents_l = [int(x) for x in parents_m.tolist()]
+    depths_l = [int(x) for x in depths_m.tolist()]
+    mask_l = mask_m.tolist()
+    assert nodes_l[0] == 7 and parents_l[0] == -1 and depths_l[0] == 0
+    seen_edges = set()
+    root_children = 0
+    for u in range(1, 16):
+        p = parents_l[u]
+        assert 0 <= p < u and depths_l[u] == depths_l[p] + 1 and 1 <= depths_l[u] <= 7
+        assert (p, nodes_l[u]) not in seen_edges
+        seen_edges.add((p, nodes_l[u]))
+        if p == 0:
+            root_children += 1
+    assert root_children >= 2, f"Calibrated Tree-16 failed to branch on uncertain root (root_children={root_children})"
+    for i in range(16):
+        anc = set()
+        cur = i
+        while cur >= 0:
+            anc.add(cur)
+            cur = parents_l[cur]
+        for j in range(16):
+            assert bool(mask_l[i][j]) == (j in anc), f"Tree mask mismatch at ({i},{j})"
+    checks += 1
+    print(f"[PASS] Commit 3 serving primitives (_FastRotatingKVCache, GDConv-Res, merged Q3/Q4, Q3 GEMV+Argmax, Calibrated DynTree16)")
+
     print(f"\nALL {checks}/{checks} trellis_kernels.py parity checks PASSED on L{L} ({mx.device_info().get('architecture', 'unknown')})!")
 
 

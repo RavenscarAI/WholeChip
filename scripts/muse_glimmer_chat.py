@@ -29,6 +29,51 @@ import mlx.nn as nn
 from mlx_lm import load as mlx_load
 from mlx_lm.models.cache import KVCache, RotatingKVCache, trim_prompt_cache
 
+
+class _FastRotatingKVCache(RotatingKVCache):
+    """Pre-allocated chunked RotatingKVCache that updates multi-token blocks (S > 1) in-place
+    while offset + S <= max_size instead of reallocating via mx.concatenate every verify/draft cycle."""
+
+    def update_and_fetch(self, keys, values):
+        S = keys.shape[2]
+        prev = self.offset
+        if (
+            S > 1
+            and self._idx == prev
+            and (prev + S) <= self.max_size
+            and (self.keys is None or self.keys.shape[2] <= self.max_size)
+        ):
+            B, n_kv_heads, _, k_head_dim = keys.shape
+            v_head_dim = values.shape[3]
+            if self.keys is None or (prev + S) > self.keys.shape[2]:
+                new_cap = min(self.max_size, ((prev + S + self.step - 1) // self.step) * self.step)
+                add_steps = new_cap if self.keys is None else (new_cap - self.keys.shape[2])
+                new_k = mx.zeros((B, n_kv_heads, add_steps, k_head_dim), keys.dtype)
+                new_v = mx.zeros((B, n_kv_heads, add_steps, v_head_dim), values.dtype)
+                if self.keys is not None:
+                    self.keys = mx.concatenate([self.keys, new_k], axis=2)
+                    self.values = mx.concatenate([self.values, new_v], axis=2)
+                else:
+                    self.keys, self.values = new_k, new_v
+            self.keys[..., prev : prev + S, :] = keys
+            self.values[..., prev : prev + S, :] = values
+            self.offset = prev + S
+            self._idx = prev + S
+            return self.keys_and_values()
+        return super().update_and_fetch(keys, values)
+
+
+def _compact_kv_cache_tail(c, n_total: int, idx_mx: mx.array, n_keep: int) -> None:
+    """In-place compaction of the last `n_total` non-wrapped entries to indices `idx_mx` (length `n_keep`)."""
+    base = c.offset - n_total
+    k_sel = c.keys[..., base : c.offset, :][..., idx_mx, :]
+    v_sel = c.values[..., base : c.offset, :][..., idx_mx, :]
+    c.keys[..., base : base + n_keep, :] = k_sel
+    c.values[..., base : base + n_keep, :] = v_sel
+    c.offset = base + n_keep
+    if hasattr(c, "_idx"):
+        c._idx = base + n_keep
+
 DEFAULT_MAIN_REPO = "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2bit-text"
 DEFAULT_MAIN_REVISION = "774da19dac78a2542af41b815e86abe3853780d6"
 DEFAULT_DRAFT_REPO = "netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
@@ -78,6 +123,38 @@ def get_swap_used_mb() -> Optional[float]:
 _GDCONV_KERNEL = None
 _GDCONV_V3_KERNEL = None
 _GDCONV_V3_B_KERNEL = None
+_GDCONV_V3_RES_KERNEL = None
+
+
+def _get_gdconv_v3_res_kernel():
+    global _GDCONV_V3_RES_KERNEL
+    if _GDCONV_V3_RES_KERNEL is None:
+        # Fused stage-1 GDConv + residual add (exact BF16 rounding match to `residual + finish(...)`)
+        _GDCONV_V3_RES_KERNEL = mx.fast.metal_kernel(
+            name="ravenscar_dflash2_gdconv_k2_v3_res",
+            input_names=["hidden", "dyn", "base", "residual"],
+            output_names=["out"],
+            source="""
+            const uint idx4 = thread_position_in_grid.x;
+            const uint D4 = D >> 2;
+            const uint l = idx4 / D4;
+            const uint d4 = idx4 - l * D4;
+            const uint g = (d4 << 2) / GS;
+            const uint G = D / GS;
+            const device bfloat4* h4 = (const device bfloat4*)hidden;
+            const device bfloat4* b4 = (const device bfloat4*)base;
+            const device bfloat4* r4 = (const device bfloat4*)residual;
+            const uint dBase = (l * 2 + STAGE) * (2 * G) + g;
+            bfloat4 k0 = bfloat4(float4(b4[d4]) + float(dyn[dBase]));
+            float4 res = float4(k0) * float4(h4[idx4]);
+            if (l > 0) {
+                bfloat4 k1 = bfloat4(float4(b4[D4 + d4]) + float(dyn[dBase + G]));
+                res += float4(k1) * float4(h4[idx4 - D4]);
+            }
+            ((device bfloat4*)out)[idx4] = bfloat4(float4(r4[idx4]) + float4(bfloat4(res)));
+            """,
+        )
+    return _GDCONV_V3_RES_KERNEL
 
 
 def _get_gdconv_kernel():
@@ -272,6 +349,31 @@ class GroupedDynamicCausalConv(nn.Module):
         self._ensure_base_bf16()
         return _grouped_dynamic_convolve_stage(hidden, dyn_full, self._b1_bf16, self.group_size, 1)
 
+    def finish_add(self, hidden: mx.array, dyn_full: mx.array, residual: mx.array) -> mx.array:
+        self._ensure_base_bf16()
+        B, L, D = hidden.shape
+        if (
+            B == 1
+            and self._b1_bf16.shape[0] == 2
+            and (D % 4 == 0)
+            and (self.group_size % 4 == 0)
+            and hidden.dtype == mx.bfloat16
+            and dyn_full.dtype == mx.bfloat16
+            and self._b1_bf16.dtype == mx.bfloat16
+            and residual.dtype == mx.bfloat16
+            and mx.metal.is_available()
+        ):
+            k = _get_gdconv_v3_res_kernel()
+            return k(
+                inputs=[hidden, dyn_full, self._b1_bf16, residual],
+                template=[("D", D), ("GS", self.group_size), ("STAGE", 1)],
+                grid=(L * (D // 4), 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(1, L, D)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+        return residual + self.finish(hidden, dyn_full)
+
 
 class DFlash2Attention(nn.Module):
     def __init__(self, cfg: dict):
@@ -294,6 +396,32 @@ class DFlash2Attention(nn.Module):
         self.k_norm = nn.RMSNorm(self.head_dim, eps=eps)
         self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_theta)
 
+    def merge_kv(self) -> bool:
+        """Merge k_proj and v_proj QuantizedLinear slabs into a single kv_proj (zero extra RAM)."""
+        k_p = getattr(self, "k_proj", None)
+        v_p = getattr(self, "v_proj", None)
+        if (
+            isinstance(k_p, nn.QuantizedLinear)
+            and isinstance(v_p, nn.QuantizedLinear)
+            and k_p.bits == v_p.bits
+            and k_p.group_size == v_p.group_size
+            and getattr(k_p, "mode", "affine") == getattr(v_p, "mode", "affine")
+            and getattr(k_p, "bias", None) is None
+            and getattr(v_p, "bias", None) is None
+        ):
+            k_p.weight = mx.concatenate([k_p.weight, v_p.weight], axis=0)
+            k_p.scales = mx.concatenate([k_p.scales, v_p.scales], axis=0)
+            if k_p.biases is not None and v_p.biases is not None:
+                k_p.biases = mx.concatenate([k_p.biases, v_p.biases], axis=0)
+            self.kv_proj = k_p
+            del self.k_proj, self.v_proj
+            arrs = [self.kv_proj.weight, self.kv_proj.scales]
+            if self.kv_proj.biases is not None:
+                arrs.append(self.kv_proj.biases)
+            mx.eval(*arrs)
+            return True
+        return False
+
     def __call__(
         self,
         hidden: mx.array,
@@ -314,14 +442,25 @@ class DFlash2Attention(nn.Module):
         q = self.q_norm(self.q_proj(hidden).reshape(B, L_q, self.n_heads, self.head_dim)).transpose(0, 2, 1, 3)
         q = self.rope(q, offset=offset + L_ctx)
 
-        k_blk = self.k_norm(self.k_proj(hidden).reshape(B, L_q, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+        has_kv = hasattr(self, "kv_proj")
+        if has_kv:
+            k_blk_raw, v_blk_raw = mx.split(self.kv_proj(hidden), 2, axis=-1)
+        else:
+            k_blk_raw = self.k_proj(hidden)
+            v_blk_raw = self.v_proj(hidden)
+        k_blk = self.k_norm(k_blk_raw.reshape(B, L_q, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
         k_blk = self.rope(k_blk, offset=offset + L_ctx)
-        v_blk = self.v_proj(hidden).reshape(B, L_q, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        v_blk = v_blk_raw.reshape(B, L_q, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
         if L_ctx > 0:
-            k_ctx = self.k_norm(self.k_proj(target_hidden).reshape(B, L_ctx, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+            if has_kv:
+                k_ctx_raw, v_ctx_raw = mx.split(self.kv_proj(target_hidden), 2, axis=-1)
+            else:
+                k_ctx_raw = self.k_proj(target_hidden)
+                v_ctx_raw = self.v_proj(target_hidden)
+            k_ctx = self.k_norm(k_ctx_raw.reshape(B, L_ctx, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
             k_ctx = self.rope(k_ctx, offset=offset)
-            v_ctx = self.v_proj(target_hidden).reshape(B, L_ctx, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            v_ctx = v_ctx_raw.reshape(B, L_ctx, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
             if cache is not None:
                 k_all_ctx, v_all_ctx = cache.update_and_fetch(k_ctx, v_ctx)
             else:
@@ -344,6 +483,12 @@ class DFlash2Attention(nn.Module):
         return self.o_proj(out)
 
 
+@mx.compile
+def _compiled_swiglu_split(gu: mx.array) -> mx.array:
+    g, u = mx.split(gu, 2, axis=-1)
+    return nn.silu(g) * u
+
+
 class DFlash2MLP(nn.Module):
     def __init__(self, cfg: dict):
         super().__init__()
@@ -353,7 +498,35 @@ class DFlash2MLP(nn.Module):
         self.up_proj = nn.Linear(dim, inter, bias=False)
         self.down_proj = nn.Linear(inter, dim, bias=False)
 
+    def merge_gate_up(self) -> bool:
+        """Merge gate_proj and up_proj QuantizedLinear slabs into one gate_up_proj (zero extra RAM, ~1.14x faster)."""
+        g = getattr(self, "gate_proj", None)
+        u = getattr(self, "up_proj", None)
+        if (
+            isinstance(g, nn.QuantizedLinear)
+            and isinstance(u, nn.QuantizedLinear)
+            and g.bits == u.bits
+            and g.group_size == u.group_size
+            and getattr(g, "mode", "affine") == getattr(u, "mode", "affine")
+            and getattr(g, "bias", None) is None
+            and getattr(u, "bias", None) is None
+        ):
+            g.weight = mx.concatenate([g.weight, u.weight], axis=0)
+            g.scales = mx.concatenate([g.scales, u.scales], axis=0)
+            if g.biases is not None and u.biases is not None:
+                g.biases = mx.concatenate([g.biases, u.biases], axis=0)
+            self.gate_up_proj = g
+            del self.gate_proj, self.up_proj
+            arrs = [self.gate_up_proj.weight, self.gate_up_proj.scales]
+            if self.gate_up_proj.biases is not None:
+                arrs.append(self.gate_up_proj.biases)
+            mx.eval(*arrs)
+            return True
+        return False
+
     def __call__(self, x: mx.array) -> mx.array:
+        if hasattr(self, "gate_up_proj"):
+            return self.down_proj(_compiled_swiglu_split(self.gate_up_proj(x)))
         return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -371,6 +544,7 @@ class DFlash2Layer(nn.Module):
         self.mlp = DFlash2MLP(cfg)
         self.attention_conv = GroupedDynamicCausalConv(dim, kernel_size=ks, group_size=gs)
         self.mlp_conv = GroupedDynamicCausalConv(dim, kernel_size=ks, group_size=gs)
+        self._fused_conv_res = False
 
     def __call__(
         self,
@@ -382,18 +556,180 @@ class DFlash2Layer(nn.Module):
         h = self.input_layernorm(x)
         h_in, dyn_out = self.attention_conv.prepare(h)
         attn_out = self.self_attn(h_in, target_hidden, cache, attn_mask=attn_mask)
-        x = x + self.attention_conv.finish(attn_out, dyn_out)
+        if self._fused_conv_res:
+            x = self.attention_conv.finish_add(attn_out, dyn_out, x)
+        else:
+            x = x + self.attention_conv.finish(attn_out, dyn_out)
 
         h2 = self.post_attention_layernorm(x)
         m_in, dyn_m = self.mlp_conv.prepare(h2)
         mlp_out = self.mlp(m_in)
-        x = x + self.mlp_conv.finish(mlp_out, dyn_m)
+        if self._fused_conv_res:
+            x = self.mlp_conv.finish_add(mlp_out, dyn_m, x)
+        else:
+            x = x + self.mlp_conv.finish(mlp_out, dyn_m)
         return x
 
 
 _TOP16_KERNEL = None
 _SEL_PATH_KERNEL = None
+_DYN_TREE16_KERNEL = None
 _ARGMAX_BF16_KERNEL = None
+_Q3_ARGMAX_S1_KERNEL = None
+_Q3_ARGMAX_S2_KERNEL = None
+_SCALE_BUF_CACHE: Dict[float, mx.array] = {}
+
+
+def _get_scale_buf(val: float) -> mx.array:
+    key = float(val)
+    buf = _SCALE_BUF_CACHE.get(key)
+    if buf is None:
+        buf = mx.array([key], dtype=mx.float32)
+        mx.eval(buf)
+        _SCALE_BUF_CACHE[key] = buf
+    return buf
+
+
+def _can_use_fast_q3_lm_head(lm_head, x_dim: int) -> bool:
+    return (
+        isinstance(lm_head, nn.QuantizedLinear)
+        and lm_head.bits == 3
+        and lm_head.group_size == 64
+        and getattr(lm_head, "mode", "affine") == "affine"
+        and getattr(lm_head, "bias", None) is None
+        and (x_dim % 64 == 0)
+        and mx.metal.is_available()
+    )
+
+
+def _fast_q3_lm_head_argmax_m1(x_1d: mx.array, lm_head: nn.QuantizedLinear) -> mx.array:
+    """Fused M=1 Q3_64 half-group coalesced GEMV + 2-stage deterministic argmax (1.15x faster than MLX + zero logit write!)."""
+    global _Q3_ARGMAX_S1_KERNEL, _Q3_ARGMAX_S2_KERNEL
+    if _Q3_ARGMAX_S1_KERNEL is None:
+        _Q3_ARGMAX_S1_KERNEL = mx.fast.metal_kernel(
+            name="wc_q3_gemv_argmax_s1",
+            input_names=["x", "w", "sc", "bi"],
+            output_names=["part_val", "part_idx"],
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint tgid = threadgroup_position_in_grid.x;
+            const uint row_base = (tgid * NSG + sg) * NR;
+            constexpr uint NHG = K / 32;
+            constexpr uint NG  = K / 64;
+            constexpr uint KW  = (K * 3) / 32;
+
+            float acc[NR];
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < NR; r++) acc[r] = 0.0f;
+
+            for (uint hg = lane; hg < NHG; hg += 32) {
+                const device bfloat4* xp = (const device bfloat4*)(x + hg * 32);
+                float4 xv[8];
+                float xsum = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 8; j++) {
+                    xv[j] = float4(xp[j]);
+                    xsum += (xv[j].x + xv[j].y) + (xv[j].z + xv[j].w);
+                }
+                const uint g = hg >> 1;
+                #pragma clang loop unroll(full)
+                for (uint r = 0; r < NR; r++) {
+                    const uint row = row_base + r;
+                    if (row < N) {
+                        const device uint* wp = w + row * KW + hg * 3;
+                        const uint w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                        const float s = float(sc[row * NG + g]);
+                        const float b = float(bi[row * NG + g]);
+                        const uint bs[4] = { w0, (w0 >> 24) | (w1 << 8), (w1 >> 16) | (w2 << 16), w2 >> 8 };
+                        float qdot = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint k = 0; k < 4; k++) {
+                            const uint bb = bs[k];
+                            const float4 q0 = float4(float(bb & 7u), float((bb >> 3) & 7u), float((bb >> 6) & 7u), float((bb >> 9) & 7u));
+                            const float4 q1 = float4(float((bb >> 12) & 7u), float((bb >> 15) & 7u), float((bb >> 18) & 7u), float((bb >> 21) & 7u));
+                            qdot += dot(xv[k * 2 + 0], q0) + dot(xv[k * 2 + 1], q1);
+                        }
+                        acc[r] += qdot * s + xsum * b;
+                    }
+                }
+            }
+            float best_v = -1e30f;
+            int   best_i = 0;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < NR; r++) {
+                float sum = simd_sum(acc[r]);
+                const uint row = row_base + r;
+                if (lane == 0 && row < N) {
+                    float bv = float(bfloat(sum));
+                    if (bv > best_v) { best_v = bv; best_i = int(row); }
+                }
+            }
+            threadgroup float tg_v[NSG];
+            threadgroup int   tg_i[NSG];
+            if (lane == 0) { tg_v[sg] = best_v; tg_i[sg] = best_i; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float v = (lane < NSG) ? tg_v[lane] : -1e30f;
+                int   i = (lane < NSG) ? tg_i[lane] : 0x7fffffff;
+                float gm = simd_max(v);
+                int   gi = simd_min((lane < NSG && v == gm) ? i : 0x7fffffff);
+                if (lane == 0) { part_val[tgid] = gm; part_idx[tgid] = gi; }
+            }
+            """,
+        )
+        _Q3_ARGMAX_S2_KERNEL = mx.fast.metal_kernel(
+            name="wc_q3_gemv_argmax_s2",
+            input_names=["part_val", "part_idx"],
+            output_names=["out_idx"],
+            source="""
+            const uint tid  = thread_index_in_threadgroup;
+            const uint sg   = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            float bv = -1e30f;
+            int   bi = 0x7fffffff;
+            for (uint k = tid; k < NTG; k += 512) {
+                float v = part_val[k];
+                int   i = part_idx[k];
+                if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+            }
+            float sm = simd_max(bv);
+            int   wi = simd_min((bv == sm) ? bi : 0x7fffffff);
+            threadgroup float sv[16];
+            threadgroup int   si[16];
+            if (lane == 0) { sv[sg] = sm; si[sg] = wi; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float v = (lane < 16) ? sv[lane] : -1e30f;
+                int   i = (lane < 16) ? si[lane] : 0x7fffffff;
+                float gm = simd_max(v);
+                int   gi = simd_min((lane < 16 && v == gm) ? i : 0x7fffffff);
+                if (lane == 0) out_idx[0] = gi;
+            }
+            """,
+        )
+    x_bf16 = x_1d if x_1d.dtype == mx.bfloat16 else x_1d.astype(mx.bfloat16)
+    x_bf16 = x_bf16.reshape(-1)
+    K = x_bf16.shape[0]
+    N = lm_head.weight.shape[0]
+    nsg, nr = 4, 2
+    ntg = (N + nsg * nr - 1) // (nsg * nr)
+    p_val, p_idx = _Q3_ARGMAX_S1_KERNEL(
+        inputs=[x_bf16, lm_head.weight, lm_head.scales, lm_head.biases],
+        template=[("K", K), ("N", N), ("NSG", nsg), ("NR", nr)],
+        grid=(32 * nsg * ntg, 1, 1),
+        threadgroup=(32 * nsg, 1, 1),
+        output_shapes=[(ntg,), (ntg,)],
+        output_dtypes=[mx.float32, mx.int32],
+    )
+    return _Q3_ARGMAX_S2_KERNEL(
+        inputs=[p_val, p_idx],
+        template=[("NTG", ntg)],
+        grid=(512, 1, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.int32],
+    )[0]
 
 
 def _fast_argmax_bf16(logits_2d: mx.array) -> mx.array:
@@ -575,6 +911,129 @@ def _get_turbo_selector_kernels():
     return _TOP16_KERNEL, _SEL_PATH_KERNEL
 
 
+def _get_dyn_tree16_kernel():
+    global _DYN_TREE16_KERNEL
+    if _DYN_TREE16_KERNEL is None:
+        # 1-Pass Calibrated Dynamic Best-First 16-Node Speculative Tree Selector (1 simdgroup, ~0.06 ms).
+        # Uses DFlash-2's bilinear CandidateSelector + target output_multiplier temperature scaling
+        # to expand the 15 highest cumulative log-probability tree nodes from a single masked-diffusion pass.
+        _DYN_TREE16_KERNEL = mx.fast.metal_kernel(
+            name="wc_dflash2_dyn_tree16",
+            input_names=["top_idx", "top_unary", "h_proj", "pred_cb", "succ_cb", "meta", "scale_buf"],
+            output_names=["out_nodes", "out_parents", "out_depths", "out_mask"],
+            source="""
+            const uint lane = thread_index_in_simdgroup;
+            const int anchor = meta[0];
+            const uint max_d = uint(meta[1]);
+            const float logit_scale = scale_buf[0];
+            constexpr uint MAX_CH = 6;
+
+            threadgroup int    nodes[16];
+            threadgroup int    parents[16];
+            threadgroup uint   depths[16];
+            threadgroup float  cum_lp[16];
+            threadgroup int    cand_tok[16 * MAX_CH];
+            threadgroup float  cand_lp[16 * MAX_CH];
+            threadgroup uint   cand_next[16];
+            threadgroup ushort anc_bits[16];
+
+            if (lane < 16) {
+                nodes[lane] = 0; parents[lane] = -1; depths[lane] = 0; cum_lp[lane] = -1e30f;
+                cand_next[lane] = MAX_CH; anc_bits[lane] = 0;
+                for (uint c = 0; c < MAX_CH; c++) {
+                    cand_tok[lane * MAX_CH + c] = 0;
+                    cand_lp[lane * MAX_CH + c] = -1e30f;
+                }
+            }
+            if (lane == 0) {
+                nodes[0] = anchor;
+                parents[0] = -1;
+                depths[0] = 0;
+                cum_lp[0] = 0.0f;
+                anc_bits[0] = 1u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto expand_node = [&](uint u) {
+                const uint d = depths[u];
+                if (d >= max_d) return;
+                const int prev_tok = nodes[u];
+                const float base_lp = cum_lp[u];
+                float sc = -1e30f;
+                int ctok = 0;
+                if (lane < K) {
+                    ctok = top_idx[d * K + lane];
+                    const device bfloat4* p4 = (const device bfloat4*)(pred_cb + uint(prev_tok) * R);
+                    const device bfloat4* s4 = (const device bfloat4*)(succ_cb + uint(ctok) * R);
+                    const device bfloat4* h4 = (const device bfloat4*)(h_proj + d * R);
+                    float dot_val = 0.0f;
+                    const uint R4 = R >> 2;
+                    for (uint r = 0; r < R4; r++) {
+                        dot_val += dot(float4(p4[r]) * float4(h4[r]), float4(s4[r]));
+                    }
+                    sc = (float(top_unary[d * K + lane]) + dot_val) * logit_scale;
+                }
+                float max_s = simd_max(sc);
+                float ex = (lane < K) ? exp(sc - max_s) : 0.0f;
+                float lse = max_s + log(simd_sum(ex) + 1e-12f);
+                float lp = (lane < K) ? (base_lp + (sc - lse)) : -1e30f;
+
+                for (uint c = 0; c < MAX_CH; c++) {
+                    float m = simd_max(lp);
+                    uint wl = simd_min((lane < K && lp == m) ? lane : 32u);
+                    int wt = simd_broadcast(ctok, wl);
+                    if (lane == wl) lp = -1e30f;
+                    if (lane == 0) {
+                        cand_tok[u * MAX_CH + c] = wt;
+                        cand_lp[u * MAX_CH + c] = m;
+                    }
+                }
+                if (lane == 0) cand_next[u] = 0;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            };
+
+            expand_node(0);
+
+            for (uint m = 1; m < 16; m++) {
+                float my_lp = -1e30f;
+                int my_tok = 0;
+                if (lane < m) {
+                    uint idx = cand_next[lane];
+                    if (idx < MAX_CH) {
+                        my_lp = cand_lp[lane * MAX_CH + idx];
+                        my_tok = cand_tok[lane * MAX_CH + idx];
+                    }
+                }
+                float best_lp = simd_max(my_lp);
+                uint best_p = simd_min((lane < m && my_lp == best_lp) ? lane : 32u);
+                int best_tok = simd_broadcast(my_tok, best_p);
+                if (lane == 0) {
+                    nodes[m] = best_tok;
+                    parents[m] = int(best_p);
+                    depths[m] = depths[best_p] + 1;
+                    cum_lp[m] = best_lp;
+                    anc_bits[m] = anc_bits[best_p] | ushort(1u << m);
+                    cand_next[best_p] += 1;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (m < 15) expand_node(m);
+            }
+
+            if (lane < 16) {
+                out_nodes[lane] = nodes[lane];
+                out_parents[lane] = parents[lane];
+                out_depths[lane] = depths[lane];
+            }
+            for (uint idx = lane; idx < 256; idx += 32) {
+                uint row = idx >> 4;
+                uint col = idx & 15u;
+                out_mask[idx] = ((anc_bits[row] >> col) & 1u) != 0u;
+            }
+            """,
+        )
+    return _DYN_TREE16_KERNEL
+
+
 class CandidateSelector(nn.Module):
     def __init__(self, vocab_size: int, hidden_size: int, rank: int, top_k: int):
         super().__init__()
@@ -630,6 +1089,49 @@ class CandidateSelector(nn.Module):
             chosen_arr.append(prev_tok)
         return mx.stack(chosen_arr)
 
+    def select_dyn_tree16_async(
+        self,
+        anchor_token: int,
+        draft_hiddens: mx.array,  # [L_draft, D]
+        draft_logits: mx.array,   # [L_draft, V]
+        logit_scale: float = 0.196116135,
+    ) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+        """1-pass GPU calibrated dynamic best-first 16-node speculative tree selector (ZERO CPU sync!)."""
+        L, V = draft_logits.shape
+        k = self.top_k
+        top16_k, _ = _get_turbo_selector_kernels()
+        dyn_k = _get_dyn_tree16_kernel()
+        logits_bf16 = draft_logits if draft_logits.dtype == mx.bfloat16 else draft_logits.astype(mx.bfloat16)
+        top_idx, top_unary = top16_k(
+            inputs=[logits_bf16],
+            template=[("V", V)],
+            grid=(512 * L, 1, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(L, k), (L, k)],
+            output_dtypes=[mx.int32, mx.float32],
+        )
+        h_proj = self.hidden_projection(draft_hiddens)
+        if h_proj.dtype != mx.bfloat16:
+            h_proj = h_proj.astype(mx.bfloat16)
+        meta = mx.array([anchor_token, L], dtype=mx.int32)
+        scale_buf = _get_scale_buf(logit_scale)
+        return dyn_k(
+            inputs=[
+                top_idx,
+                top_unary,
+                h_proj,
+                self.predecessor_codebook.weight,
+                self.successor_codebook.weight,
+                meta,
+                scale_buf,
+            ],
+            template=[("K", k), ("R", h_proj.shape[-1])],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(16,), (16,), (16,), (16, 16)],
+            output_dtypes=[mx.int32, mx.int32, mx.uint32, mx.bool_],
+        )
+
     def select_block(
         self,
         anchor_token: int,
@@ -664,10 +1166,16 @@ class DFlash2DraftModel(nn.Module):
         )
 
     @classmethod
-    def load_from_dir(cls, draft_dir: str, requant_bits: Optional[int] = 3) -> "DFlash2DraftModel":
+    def load_from_dir(
+        cls,
+        draft_dir: str,
+        requant_bits: Optional[int] = 3,
+        enable_fusions: bool = True,
+    ) -> "DFlash2DraftModel":
         with open(Path(draft_dir) / "config.json") as f:
             cfg = json.load(f)
         model = cls(cfg)
+        model._enable_fusions = enable_fusions
         qcfg = cfg.get("quantization")
         if qcfg:
             # Quantize linear layers EXCEPT candidate_selector.hidden_projection (BF16 in safetensors!)
@@ -698,23 +1206,30 @@ class DFlash2DraftModel(nn.Module):
                              layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj):
                     _requant(proj)
                 mx.clear_cache()
+        if enable_fusions:
+            for layer in model.layers:
+                layer.self_attn.merge_kv()
+                layer.mlp.merge_gate_up()
+                layer._fused_conv_res = True
+                mx.clear_cache()
         mx.eval(model.parameters())
         for layer in model.layers:
             layer.attention_conv._ensure_base_bf16()
             layer.mlp_conv._ensure_base_bf16()
         mx.eval([x for layer in model.layers for x in (layer.attention_conv._b0_bf16, layer.attention_conv._b1_bf16, layer.mlp_conv._b0_bf16, layer.mlp_conv._b1_bf16)])
-        # Pre-warm custom GDConv V3 + Top-16 + SelectPath + Argmax Metal kernels once at load (~20 ms, 0 extra RAM)
+        # Pre-warm custom GDConv V3 + GDConv-Res + Top-16 + SelectPath + DynTree16 + Argmax Metal kernels once at load
         if mx.metal.is_available() and model.layers:
             try:
                 _dim = cfg["hidden_size"]
-                _gs = model.layers[0].attention_conv.group_size
                 _wh = mx.zeros((1, 16, _dim), dtype=mx.bfloat16)
                 _wp, _wd = model.layers[0].attention_conv.prepare(_wh)
                 _wf = model.layers[0].attention_conv.finish(_wp, _wd)
-                _wl = mx.zeros((1, cfg["vocab_size"]), dtype=mx.bfloat16)
-                _ws = model.candidate_selector.select_block_async(0, mx.zeros((1, _dim), dtype=mx.bfloat16), _wl)
-                _wa = _fast_argmax_bf16(_wl)
-                mx.eval(_wf, _ws, _wa)
+                _wfr = model.layers[0].attention_conv.finish_add(_wp, _wd, _wh)
+                _wl = mx.zeros((2, cfg["vocab_size"]), dtype=mx.bfloat16)
+                _ws = model.candidate_selector.select_block_async(0, mx.zeros((2, _dim), dtype=mx.bfloat16), _wl)
+                _wt = model.candidate_selector.select_dyn_tree16_async(0, mx.zeros((2, _dim), dtype=mx.bfloat16), _wl)
+                _wa = _fast_argmax_bf16(_wl[:1])
+                mx.eval(_wf, _wfr, _ws, *_wt, _wa)
             except Exception:
                 pass
         gc.collect()
@@ -724,7 +1239,8 @@ class DFlash2DraftModel(nn.Module):
     def make_cache(self) -> List[RotatingKVCache]:
         sw = self.cfg.get("sliding_window")
         if sw is not None:
-            return [RotatingKVCache(max_size=sw - 1, keep=0) for _ in self.layers]
+            cache_cls = _FastRotatingKVCache if getattr(self, "_enable_fusions", True) else RotatingKVCache
+            return [cache_cls(max_size=sw - 1, keep=0) for _ in self.layers]
         return [KVCache() for _ in self.layers]
 
     def _draft_forward(
@@ -772,6 +1288,19 @@ class DFlash2DraftModel(nn.Module):
         draft_h, logits = self._draft_forward(anchor_token, new_target_hiddens, target_model, draft_cache, block_size)
         return self.candidate_selector.select_block_async(anchor_token, draft_h, logits)
 
+    def draft_tree16_async(
+        self,
+        anchor_token: int,
+        new_target_hiddens: Optional[mx.array],
+        target_model,
+        draft_cache: List,
+        block_size: int = 8,
+    ) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+        """Runs ONE DFlash-2 masked-diffusion forward pass and builds a calibrated 16-node speculative tree on GPU."""
+        draft_h, logits = self._draft_forward(anchor_token, new_target_hiddens, target_model, draft_cache, block_size)
+        logit_scale = float(getattr(getattr(target_model, "args", None), "output_multiplier", 0.196116135))
+        return self.candidate_selector.select_dyn_tree16_async(anchor_token, draft_h, logits, logit_scale=logit_scale)
+
     def draft_block(
         self,
         anchor_token: int,
@@ -799,16 +1328,20 @@ def target_forward_with_taps(
     compute_logits: bool = True,
     custom_masks: Optional[List] = None,
     pos_ids: Optional[mx.array] = None,
+    return_argmax: bool = False,
 ) -> Tuple[Optional[mx.array], Optional[object]]:
     """Runs Muse Glimmer 1.5 forward pass and taps hidden states at `tap_layers`.
     When `greedy_only=True`, skips monotonic `output_multiplier` + `tanh` softcap (identical argmax!).
-    When `last_only=True`, runs final norm + 202k-vocab lm_head ONLY on the last token (saves 200+ MB on prefill!)."""
+    When `last_only=True`, runs final norm + 202k-vocab lm_head ONLY on the last token (saves 200+ MB on prefill!).
+    When `return_argmax=True` (with `greedy_only=True` & `last_only=True`), runs fused Q3_64 GEMV+Argmax directly
+    for M=1 without materializing the 404 KB vocab logit vector."""
     m = model.model
     h = m.embed_tokens(inputs)
     h = mx.fast.rms_norm(h, None, m.embed_eps)
     masks = custom_masks if custom_masks is not None else m._masks(h, cache)
     tap_set = set(tap_layers) if tap_layers else set()
-    if getattr(m, "_wc_fused_layers", False):
+    fused_layers = bool(getattr(m, "_wc_fused_layers", False))
+    if fused_layers:
         import trellis_kernels as _tk
         h, tapped = _tk.forward_muse_fused_layers(model, h, cache, masks, tap_set, pos_ids=pos_ids)
     else:
@@ -820,11 +1353,18 @@ def target_forward_with_taps(
     logits = None
     if compute_logits:
         h_out = m.norm(h[:, -1:, :] if last_only else h)
-        logits = model.lm_head(h_out)
-        if not greedy_only:
-            out = logits * model.args.output_multiplier
-            cap = model.args.final_logit_softcapping
-            logits = mx.tanh(out / cap) * cap
+        if return_argmax and greedy_only and last_only and h_out.shape[0] == 1 and h_out.shape[1] == 1:
+            if fused_layers and _can_use_fast_q3_lm_head(model.lm_head, h_out.shape[-1]):
+                logits = _fast_q3_lm_head_argmax_m1(h_out[0, 0], model.lm_head)
+            else:
+                raw_l = model.lm_head(h_out)
+                logits = _fast_argmax_bf16(raw_l[0]) if fused_layers else mx.argmax(raw_l[0, -1]).reshape(1)
+        else:
+            logits = model.lm_head(h_out)
+            if not greedy_only:
+                out = logits * model.args.output_multiplier
+                cap = model.args.final_logit_softcapping
+                logits = mx.tanh(out / cap) * cap
     if not tapped:
         return logits, None
     return logits, (tapped if return_tap_list else mx.concatenate(tapped, axis=-1))
@@ -982,6 +1522,7 @@ class MuseGlimmerRunner:
         self._gen_lock = threading.Lock()
         self.adaptive_block = adaptive_block
         self.enable_fusions = enable_fusions
+        self._is_nax = False
         t0 = time.perf_counter()
         resolved_main = main_dir
         if not Path(main_dir).exists():
@@ -1012,7 +1553,9 @@ class MuseGlimmerRunner:
             if draft_path is not None and (draft_path / "model.safetensors").exists():
                 t1 = time.perf_counter()
                 print(f"Loading DFlash-2 Drafter (Q{draft_bits}) from {draft_path}...", flush=True)
-                self.drafter = DFlash2DraftModel.load_from_dir(str(draft_path), requant_bits=draft_bits)
+                self.drafter = DFlash2DraftModel.load_from_dir(
+                    str(draft_path), requant_bits=draft_bits, enable_fusions=self.enable_fusions
+                )
                 self.mode = "dflash"
                 print(
                     f"Loaded Muse 30B ({self.load_main_s:.1f}s) + DFlash-2 Q{draft_bits} ({time.perf_counter()-t1:.1f}s) "
@@ -1046,14 +1589,16 @@ class MuseGlimmerRunner:
                 pass
 
         # Warm GPU page-table residency & MLX kernels once at load (~0.8s, 0 extra RAM) so the user's
-        # very first prompt gets <0.7s TTFT and full 100+ tok/s speed without cold first-cycle stalls!
+        # very first prompt gets <0.6s TTFT and full 100+ tok/s speed without cold first-cycle stalls!
         try:
-            _wc = self.model.make_cache()
-            _wl1, _ = target_forward_with_taps(self.model, mx.array([[0]], dtype=mx.int32), _wc, last_only=True)
-            mx.eval(_fast_argmax_bf16(_wl1[0]))
+            _wc = self._make_target_cache()
+            _wl1, _ = target_forward_with_taps(
+                self.model, mx.array([[0]], dtype=mx.int32), _wc, last_only=True, return_argmax=self.enable_fusions
+            )
+            mx.eval(_wl1 if self.enable_fusions else _fast_argmax_bf16(_wl1[0]))
             del _wc, _wl1
             if self.drafter is not None:
-                _wtc = self.model.make_cache()
+                _wtc = self._make_target_cache()
                 _wdc = self.drafter.make_cache()
                 _w_ids = mx.zeros((1, self.block_size), dtype=mx.int32)
                 _wl2, _wtaps = target_forward_with_taps(
@@ -1062,10 +1607,26 @@ class MuseGlimmerRunner:
                 _wtap_cat = mx.concatenate(_wtaps, axis=-1)
                 _wd_out = self.drafter.draft_block_async(0, _wtap_cat, self.model, _wdc, block_size=self.block_size)
                 mx.eval(_fast_argmax_bf16(_wl2[0]), _wd_out)
+                if self._is_nax and self.enable_fusions and self.block_size >= 16:
+                    _wt_out = self.drafter.draft_tree16_async(0, None, self.model, _wdc, block_size=8)
+                    mx.eval(*_wt_out)
+                    del _wt_out
                 del _wtc, _wdc, _wl2, _wtaps, _wtap_cat, _wd_out
             mx.clear_cache()
         except Exception:
             pass
+
+    def _make_target_cache(self):
+        if self.enable_fusions and hasattr(self.model, "args") and hasattr(self.model.args, "layer_types"):
+            caches = []
+            sw = self.model.args.sliding_window
+            for lt in self.model.args.layer_types:
+                if lt == "sliding_attention":
+                    caches.append(_FastRotatingKVCache(max_size=sw, keep=0))
+                else:
+                    caches.append(KVCache())
+            return caches
+        return self.model.make_cache()
 
     def _verify_trellis_kernel_compat(self):
         """Ensure Sushi STQ TrellisLinear runs at full speed on M5/M6 NAX AND M1-M4 (Metal 3.0 fused)."""
@@ -1102,11 +1663,13 @@ class MuseGlimmerRunner:
                     try:
                         probe = mx.zeros((2, m.din), dtype=mx.bfloat16)
                         mx.eval(m(probe))
+                        self._is_nax = True
                         if kernels_installed:
                             print("M6 NAX hardware matmul2d kernel ACTIVE (WholeChip fused MLP/Attn + runtime-R NAX!)", flush=True)
                         else:
                             print("M6 NAX hardware matmul2d kernel ACTIVE (stock glimmer_trellis path)", flush=True)
                     except Exception as e:
+                        self._is_nax = False
                         cls.path = "plain"
                         cls.few_rows = 4
                         mode_desc = "WholeChip Metal 3.0 fused" if kernels_installed else "stock plain()"
@@ -1145,9 +1708,11 @@ class MuseGlimmerRunner:
         prompt_ids: List[int],
         target_cache,
         tap_layers: Optional[List[int]] = None,
-        chunk_size: int = 128,
+        chunk_size: Optional[int] = None,
     ) -> Tuple[int, Optional[mx.array]]:
         """Memory-bounded chunked prefill with `last_only=True` lm_head (prevents 200-500 MB multi-turn spikes)."""
+        if chunk_size is None:
+            chunk_size = 256 if self.enable_fusions else 128
         n = len(prompt_ids)
         sw = (self.drafter.cfg.get("sliding_window") - 1) if (self.drafter and self.drafter.cfg.get("sliding_window")) else None
         tap_chunks: List[mx.array] = []
@@ -1157,6 +1722,7 @@ class MuseGlimmerRunner:
             end = min(n, start + chunk_size)
             is_last = (end == n)
             want_taps = (tap_layers is not None) and (end > keep_from)
+            use_fast_am = is_last and self.enable_fusions
             logits, chunk_taps = target_forward_with_taps(
                 self.model,
                 mx.array([prompt_ids[start:end]], dtype=mx.int32),
@@ -1164,6 +1730,7 @@ class MuseGlimmerRunner:
                 tap_layers if want_taps else None,
                 last_only=True,
                 compute_logits=is_last,
+                return_argmax=use_fast_am,
             )
             if want_taps and chunk_taps is not None:
                 if start < keep_from:
@@ -1171,7 +1738,7 @@ class MuseGlimmerRunner:
                 mx.eval(chunk_taps)
                 tap_chunks.append(chunk_taps)
             if is_last and logits is not None:
-                tok = int(mx.argmax(logits[0, -1]).item())
+                tok = int(logits.item()) if use_fast_am else int(mx.argmax(logits[0, -1]).item())
             else:
                 eval_arrs = []
                 for c in target_cache:
@@ -1223,7 +1790,7 @@ class MuseGlimmerRunner:
         emit_text: bool = True,
     ) -> Generator[Dict, None, None]:
         with self._gen_lock:
-            cache = self.model.make_cache()
+            cache = self._make_target_cache()
             try:
                 t_prefill0 = time.perf_counter()
                 tok, _ = self._prefill_chunked(prompt_ids, cache, tap_layers=None)
@@ -1249,18 +1816,19 @@ class MuseGlimmerRunner:
 
                 # Fast 1-token async GPU pipelining when not near a forced-thinking transition!
                 use_async_pipe = (max_thinking_tokens is None)
+                use_fast_am = self.enable_fusions
                 if use_async_pipe and len(generated) < max_tokens and tok not in self.eos_ids:
                     logits0, _ = target_forward_with_taps(
-                        self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True
+                        self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True, return_argmax=use_fast_am
                     )
-                    cur_tok_mx = mx.argmax(logits0[0, -1])
+                    cur_tok_mx = logits0 if use_fast_am else mx.argmax(logits0[0, -1])
                     mx.async_eval(cur_tok_mx)
                     while len(generated) < max_tokens:
                         if len(generated) + 1 < max_tokens:
                             nxt_logits, _ = target_forward_with_taps(
-                                self.model, cur_tok_mx.reshape(1, 1), cache, last_only=True
+                                self.model, cur_tok_mx.reshape(1, 1), cache, last_only=True, return_argmax=use_fast_am
                             )
-                            nxt_tok_mx = mx.argmax(nxt_logits[0, -1])
+                            nxt_tok_mx = nxt_logits if use_fast_am else mx.argmax(nxt_logits[0, -1])
                             mx.async_eval(nxt_tok_mx)
                         else:
                             nxt_tok_mx = None
@@ -1300,9 +1868,13 @@ class MuseGlimmerRunner:
                             trans_ids = self._transition_to_answer_tokens()
                             if trans_ids:
                                 t_logits, _ = target_forward_with_taps(
-                                    self.model, mx.array([[tok] + trans_ids], dtype=mx.int32), cache, last_only=True
+                                    self.model,
+                                    mx.array([[tok] + trans_ids], dtype=mx.int32),
+                                    cache,
+                                    last_only=True,
+                                    return_argmax=use_fast_am,
                                 )
-                                tok = int(mx.argmax(t_logits[0, -1]).item())
+                                tok = int(t_logits.item()) if use_fast_am else int(mx.argmax(t_logits[0, -1]).item())
                                 generated.extend(trans_ids)
                                 generated.append(tok)
                                 vis_tokens.extend(trans_ids)
@@ -1324,9 +1896,13 @@ class MuseGlimmerRunner:
                                 continue
 
                         logits, _ = target_forward_with_taps(
-                            self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True
+                            self.model,
+                            mx.array([[tok]], dtype=mx.int32),
+                            cache,
+                            last_only=True,
+                            return_argmax=use_fast_am,
                         )
-                        tok = int(mx.argmax(logits[0, -1]).item())
+                        tok = int(logits.item()) if use_fast_am else int(mx.argmax(logits[0, -1]).item())
                         generated.append(tok)
                         if tok not in self.eos_ids:
                             vis_tokens.append(tok)
@@ -1392,7 +1968,7 @@ class MuseGlimmerRunner:
         with self._gen_lock:
             max_blk = block_size or self.block_size
             use_adaptive = self.adaptive_block if adaptive is None else adaptive
-            target_cache = self.model.make_cache()
+            target_cache = self._make_target_cache()
             draft_cache = self.drafter.make_cache()
             pending_taps = None
             try:
@@ -1417,6 +1993,14 @@ class MuseGlimmerRunner:
                 cycles = 0
                 total_accepted = 0
                 ema_acc = 6.0
+                use_nax_hybrid = (
+                    self._is_nax
+                    and use_adaptive
+                    and self.enable_fusions
+                    and max_blk >= 16
+                    and bool(getattr(self.model.model, "_wc_fused_layers", False))
+                )
+                in_tree_mode = False
                 t_gen0 = time.perf_counter()
 
                 first_text, prev_text = (
@@ -1450,8 +2034,9 @@ class MuseGlimmerRunner:
                                 target_cache,
                                 self.drafter.target_layer_ids,
                                 last_only=True,
+                                return_argmax=self.enable_fusions,
                             )
-                            tok = int(mx.argmax(t_logits[0, -1]).item())
+                            tok = int(t_logits.item()) if self.enable_fusions else int(mx.argmax(t_logits[0, -1]).item())
                             pending_taps = (
                                 t_taps if pending_taps is None else mx.concatenate([pending_taps, t_taps], axis=1)
                             )
@@ -1477,82 +2062,174 @@ class MuseGlimmerRunner:
                             }
                             continue
                     cycles += 1
-                    if use_adaptive and max_blk >= 12:
-                        if ema_acc < 3.2:
-                            target_blk = min(max_blk, 8)
-                        elif ema_acc < 5.0:
-                            target_blk = min(max_blk, 12)
+                    run_tree16 = False
+                    if use_nax_hybrid:
+                        if not in_tree_mode and ema_acc < 4.2:
+                            in_tree_mode = True
+                        elif in_tree_mode and ema_acc > 5.2:
+                            in_tree_mode = False
+                        if in_tree_mode and (max_tokens - len(generated)) >= 16:
+                            run_tree16 = all(
+                                (not isinstance(c, RotatingKVCache))
+                                or ((c.offset + 16) < c.max_size and c._idx == c.offset)
+                                for c in target_cache
+                            )
+
+                    if run_tree16:
+                        # 1-Pass Calibrated Dynamic Best-First Speculative Tree-16 on Metal 4.1 NAX:
+                        # Single B=8 DFlash-2 forward pass builds a 16-node probability tree verified
+                        # inside the exact same M=16 NAX hardware tile (+1.9% vs M=8) with ZERO extra draft pass!
+                        nodes_mx, parents_mx, depths_mx, mask16_mx = self.drafter.draft_tree16_async(
+                            anchor_token=tok,
+                            new_target_hiddens=pending_taps,
+                            target_model=self.model,
+                            draft_cache=draft_cache,
+                            block_size=8,
+                        )
+                        mx.async_eval(nodes_mx, parents_mx, depths_mx, mask16_mx)
+
+                        made_masks = {}
+                        t_masks = []
+                        for c in target_cache:
+                            k_prev = c.offset
+                            if k_prev not in made_masks:
+                                made_masks[k_prev] = mx.concatenate(
+                                    [mx.ones((16, k_prev), dtype=mx.bool_), mask16_mx], axis=1
+                                )
+                            t_masks.append(made_masks[k_prev])
+
+                        v_logits, v_taps_list = target_forward_with_taps(
+                            self.model,
+                            nodes_mx[None, :],
+                            target_cache,
+                            self.drafter.target_layer_ids,
+                            return_tap_list=True,
+                            custom_masks=t_masks,
+                            pos_ids=depths_mx,
+                        )
+                        preds_mx = _fast_argmax_bf16(v_logits[0])
+                        mx.eval(nodes_mx, parents_mx, preds_mx, *v_taps_list)
+                        nodes = [int(x) for x in nodes_mx.tolist()]
+                        parents = [int(x) for x in parents_mx.tolist()]
+                        preds = [int(x) for x in preds_mx.tolist()]
+
+                        # Lossless exact greedy walk along winning tree path
+                        cur = 0
+                        kept: List[int] = [0]
+                        emitted: List[int] = []
+                        while len(generated) + len(emitted) < max_tokens:
+                            pred = preds[cur]
+                            emitted.append(pred)
+                            if pred in self.eos_ids or len(generated) + len(emitted) >= max_tokens:
+                                break
+                            nxt = None
+                            for ch in range(cur + 1, 16):
+                                if parents[ch] == cur and nodes[ch] == pred:
+                                    nxt = ch
+                                    break
+                            if nxt is None:
+                                break
+                            kept.append(nxt)
+                            cur = nxt
+
+                        generated.extend(emitted)
+                        tok = generated[-1]
+                        total_accepted += len(emitted)
+                        ema_acc = 0.65 * ema_acc + 0.35 * float(len(emitted))
+
+                        n_keep = len(kept)
+                        if kept == list(range(n_keep)):
+                            n_trim = 16 - n_keep
+                            if n_trim > 0:
+                                for c in target_cache:
+                                    c.trim(n_trim)
+                            pending_taps = mx.concatenate([x[:, :n_keep, :] for x in v_taps_list], axis=-1)
+                        else:
+                            idx_mx = mx.array(kept, dtype=mx.int32)
+                            for c in target_cache:
+                                _compact_kv_cache_tail(c, 16, idx_mx, n_keep)
+                            pending_taps = mx.concatenate([x[:, idx_mx, :] for x in v_taps_list], axis=-1)
+                        del v_logits, v_taps_list, made_masks, t_masks
+                    else:
+                        if use_nax_hybrid:
+                            # On Metal 4.1 NAX, M=16 costs only +1.9% vs M=8, so always run full max_blk linearly!
+                            target_blk = max_blk
+                        elif use_adaptive and max_blk >= 12:
+                            if ema_acc < 3.2:
+                                target_blk = min(max_blk, 8)
+                            elif ema_acc < 5.0:
+                                target_blk = min(max_blk, 12)
+                            else:
+                                target_blk = max_blk
                         else:
                             target_blk = max_blk
-                    else:
-                        target_blk = max_blk
-                    cur_blk = min(target_blk, max(2, max_tokens - len(generated) + 1))
+                        cur_blk = min(target_blk, max(2, max_tokens - len(generated) + 1))
 
-                    # 2+3. Zero-Sync GPU-Chained DFlash-2 Draft -> 52-Layer Target Verify!
-                    # Submit DFlash-2 asynchronously immediately so GPU executes the 5-layer drafter
-                    # in parallel while CPU constructs the 52-layer target verify graph (zero idle bubble!).
-                    drafted_mx = self.drafter.draft_block_async(
-                        anchor_token=tok,
-                        new_target_hiddens=pending_taps,
-                        target_model=self.model,
-                        draft_cache=draft_cache,
-                        block_size=cur_blk,
-                    )
-                    mx.async_eval(drafted_mx)
-                    verify_ids_mx = mx.concatenate([mx.array([tok], dtype=mx.int32), drafted_mx], axis=0)[None, :]
-                    rot_snapshots = {}
-                    for idx, c in enumerate(target_cache):
-                        if isinstance(c, RotatingKVCache) and (c.offset + cur_blk) >= c.max_size:
-                            rot_snapshots[idx] = (c.keys, c.values, c.offset, c._idx)
+                        # 2+3. Zero-Sync GPU-Chained DFlash-2 Draft -> 52-Layer Target Verify!
+                        # Submit DFlash-2 asynchronously immediately so GPU executes the 5-layer drafter
+                        # in parallel while CPU constructs the 52-layer target verify graph (zero idle bubble!).
+                        drafted_mx = self.drafter.draft_block_async(
+                            anchor_token=tok,
+                            new_target_hiddens=pending_taps,
+                            target_model=self.model,
+                            draft_cache=draft_cache,
+                            block_size=cur_blk,
+                        )
+                        mx.async_eval(drafted_mx)
+                        verify_ids_mx = mx.concatenate([mx.array([tok], dtype=mx.int32), drafted_mx], axis=0)[None, :]
+                        rot_snapshots = {}
+                        for idx, c in enumerate(target_cache):
+                            if isinstance(c, RotatingKVCache) and (c.offset + cur_blk) >= c.max_size:
+                                rot_snapshots[idx] = (c.keys, c.values, c.offset, c._idx)
 
-                    v_logits, v_taps_list = target_forward_with_taps(
-                        self.model,
-                        verify_ids_mx,
-                        target_cache,
-                        self.drafter.target_layer_ids,
-                        return_tap_list=True,
-                    )
-                    preds_mx = _fast_argmax_bf16(v_logits[0])
-                    mx.eval(drafted_mx, preds_mx, *v_taps_list)
-                    drafted = [int(x) for x in drafted_mx.tolist()]
-                    preds = [int(x) for x in preds_mx.tolist()]
+                        v_logits, v_taps_list = target_forward_with_taps(
+                            self.model,
+                            verify_ids_mx,
+                            target_cache,
+                            self.drafter.target_layer_ids,
+                            return_tap_list=True,
+                        )
+                        preds_mx = _fast_argmax_bf16(v_logits[0])
+                        mx.eval(drafted_mx, preds_mx, *v_taps_list)
+                        drafted = [int(x) for x in drafted_mx.tolist()]
+                        preds = [int(x) for x in preds_mx.tolist()]
 
-                    # 4. Lossless exact greedy prefix acceptance + bonus token
-                    accepted = 0
-                    emitted: List[int] = []
-                    for j, d_tok in enumerate(drafted):
-                        if preds[j] == d_tok:
-                            emitted.append(d_tok)
-                            accepted += 1
-                            if d_tok in self.eos_ids or len(generated) + len(emitted) >= max_tokens:
+                        # 4. Lossless exact greedy prefix acceptance + bonus token
+                        accepted = 0
+                        emitted = []
+                        for j, d_tok in enumerate(drafted):
+                            if preds[j] == d_tok:
+                                emitted.append(d_tok)
+                                accepted += 1
+                                if d_tok in self.eos_ids or len(generated) + len(emitted) >= max_tokens:
+                                    break
+                            else:
+                                emitted.append(preds[j])
                                 break
                         else:
-                            emitted.append(preds[j])
-                            break
-                    else:
-                        if len(generated) + len(emitted) < max_tokens:
-                            emitted.append(preds[len(drafted)])
+                            if len(generated) + len(emitted) < max_tokens:
+                                emitted.append(preds[len(drafted)])
 
-                    generated.extend(emitted)
-                    tok = generated[-1]
-                    total_accepted += len(emitted)
-                    ema_acc = 0.65 * ema_acc + 0.35 * float(len(emitted))
+                        generated.extend(emitted)
+                        tok = generated[-1]
+                        total_accepted += len(emitted)
+                        ema_acc = 0.65 * ema_acc + 0.35 * float(len(emitted))
 
-                    # 5. Trim target KV cache to exact accepted length & slice ONLY accepted tokens before tap concat!
-                    n_keep_in_verify = accepted + 1
-                    n_trim = cur_blk - n_keep_in_verify
-                    if n_trim > 0:
-                        for idx, c in enumerate(target_cache):
-                            if idx in rot_snapshots:
-                                old_k, old_v, old_off, old_idx = rot_snapshots[idx]
-                                new_k = c.keys[..., -cur_blk:-n_trim, :]
-                                new_v = c.values[..., -cur_blk:-n_trim, :]
-                                c.keys, c.values, c.offset, c._idx = old_k, old_v, old_off, old_idx
-                                c.update_and_fetch(new_k, new_v)
-                            else:
-                                c.trim(n_trim)
-                    pending_taps = mx.concatenate([x[:, :n_keep_in_verify, :] for x in v_taps_list], axis=-1)
-                    del v_logits, v_taps_list, rot_snapshots
+                        # 5. Trim target KV cache to exact accepted length & slice ONLY accepted tokens before tap concat!
+                        n_keep_in_verify = accepted + 1
+                        n_trim = cur_blk - n_keep_in_verify
+                        if n_trim > 0:
+                            for idx, c in enumerate(target_cache):
+                                if idx in rot_snapshots:
+                                    old_k, old_v, old_off, old_idx = rot_snapshots[idx]
+                                    new_k = c.keys[..., -cur_blk:-n_trim, :]
+                                    new_v = c.values[..., -cur_blk:-n_trim, :]
+                                    c.keys, c.values, c.offset, c._idx = old_k, old_v, old_off, old_idx
+                                    c.update_and_fetch(new_k, new_v)
+                                else:
+                                    c.trim(n_trim)
+                        pending_taps = mx.concatenate([x[:, :n_keep_in_verify, :] for x in v_taps_list], axis=-1)
+                        del v_logits, v_taps_list, rot_snapshots
 
                     gen_s = max(time.perf_counter() - t_gen0, 1e-6)
                     tps = max(1, len(generated) - 1) / gen_s

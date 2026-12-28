@@ -55,6 +55,7 @@ def main():
     ap.add_argument("--model", default=mgc.DEFAULT_MAIN_DIR)
     ap.add_argument("--layer", type=int, default=26)
     ap.add_argument("--trials", type=int, default=10)
+    ap.add_argument("--extended", action="store_true", help="Also benchmark M=1,64,128 (FEW V2 & NAX V4 TM=2 prefill)")
     ap.add_argument("--json-out", type=str, default=None)
     args = ap.parse_args()
 
@@ -88,9 +89,10 @@ def main():
     plain_fn, few_fn, many_fn = gdict["plain"], gdict["few"], gdict["many"]
     has_nax = bool(gdict.get("NAX", False))
 
+    m_list = [1, 2, 4, 8, 16, 24, 32, 64, 128] if args.extended else [2, 4, 8, 16, 24, 32]
     print(f"=== WholeChip Pure Metal 3.0 Non-NAX Fused Trellis V2 Benchmark (Real L{args.layer} mlp.gate_proj: 6656 x 19968, {t_arr.nbytes/1e6:.2f} MB) ===")
     rows = []
-    for M in [2, 4, 8, 16, 24, 32]:
+    for M in m_list:
         x = mx.random.normal((M, 6656), dtype=mx.bfloat16)
         mx.eval(x)
 
@@ -150,9 +152,9 @@ def main():
         rows.append(row)
         nax_s = f"{med_nax2:5.2f} ms (stock {med_nax:5.2f})" if med_nax2 is not None else "   n/a"
         print(
-            f"  M={M:2d} | stock ({stock_name:5s}): {med_stock:6.2f} ms (temp {stock_temp_mb:5.1f} MB) | "
+            f"  M={M:3d} | stock ({stock_name:5s}): {med_stock:6.2f} ms (temp {stock_temp_mb:5.1f} MB) | "
             f"WholeChip M3 Fused: {med_m3:5.2f} ms (temp {m3_temp_mb:4.1f} MB, {med_stock/med_m3:5.2f}x!) | "
-            f"M6 NAX V2: {nax_s} | cos={cos:.6f}"
+            f"M6 NAX V4: {nax_s} | cos={cos:.6f}"
         )
 
     if args.json_out:
