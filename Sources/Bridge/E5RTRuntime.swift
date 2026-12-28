@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
 
+import Accelerate
 import Darwin
 import Foundation
 
@@ -206,10 +207,21 @@ public final class E5RTBridge {
         try check(bufGetPtr(outBuf, &outPtr), step: "get_data_ptr_out")
         guard let inPtr, let outPtr else { throw .invalidState(detail: "data ptr nil") }
 
-        let inFP16 = inputValues.map { Float16($0) }
-        inFP16.withUnsafeBytes { src in
-            guard let srcBase = src.baseAddress else { return }
-            inPtr.copyMemory(from: srcBase, byteCount: inBytes)
+        if !inputValues.isEmpty {
+            inputValues.withUnsafeBufferPointer { src in
+                guard let srcPtr = src.baseAddress else { return }
+                var sBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcPtr),
+                    height: 1, width: vImagePixelCount(inputValues.count),
+                    rowBytes: inputValues.count * MemoryLayout<Float>.stride
+                )
+                var dBuf = vImage_Buffer(
+                    data: inPtr,
+                    height: 1, width: vImagePixelCount(inputValues.count),
+                    rowBytes: inBytes
+                )
+                vImageConvert_PlanarFtoPlanar16F(&sBuf, &dBuf, 0)
+            }
         }
 
         try check(portBind(inPort, inBuf), step: "bind_input_buffer")
@@ -221,11 +233,23 @@ public final class E5RTBridge {
         // Warmup execute
         try check(streamExecSync(stream), step: "stream_execute_sync_warmup")
 
-        // Read output right after warmup
-        var outFP16 = [Float16](repeating: 0, count: outputCount)
-        outFP16.withUnsafeMutableBytes { dst in
-            guard let dstBase = dst.baseAddress else { return }
-            dstBase.copyMemory(from: outPtr, byteCount: outBytes)
+        // Read output right after warmup (vectorized fp16 -> fp32)
+        var outFP32 = [Float](repeating: 0, count: outputCount)
+        if outputCount > 0 {
+            outFP32.withUnsafeMutableBufferPointer { dst in
+                guard let dstPtr = dst.baseAddress else { return }
+                var sBuf = vImage_Buffer(
+                    data: outPtr,
+                    height: 1, width: vImagePixelCount(outputCount),
+                    rowBytes: outBytes
+                )
+                var dBuf = vImage_Buffer(
+                    data: dstPtr,
+                    height: 1, width: vImagePixelCount(outputCount),
+                    rowBytes: outputCount * MemoryLayout<Float>.stride
+                )
+                vImageConvert_Planar16FtoPlanarF(&sBuf, &dBuf, 0)
+            }
         }
 
         // Timed loop
@@ -240,6 +264,6 @@ public final class E5RTBridge {
         times.sort()
         let median = times.isEmpty ? 0 : times[times.count / 2]
 
-        return (outFP16.map { Float($0) }, compileMs, median)
+        return (outFP32, compileMs, median)
     }
 }

@@ -23,6 +23,22 @@ typedef NS_ENUM(NSInteger, RNBStatus) {
     RNBStatusInvalidState = 12,
 };
 
+/// Hardware metadata queried dynamically from `_ANEDeviceInfo`.
+typedef struct RNBDeviceInfo {
+    BOOL hasANE;
+    int32_t numANEs;
+    int32_t numANECores;
+    int64_t boardType;
+    char architecture[32];
+    char subType[32];
+} RNBDeviceInfo;
+
+/// Queries ANE silicon metadata (`hasANE`, `numANEs`, `numANECores`, `arch`, `subType`).
+RNBStatus rnb_query_device_info(
+    const char *frameworkPath,
+    RNBDeviceInfo *outInfo
+);
+
 /// Resolves private runtime classes and checks required selectors by name.
 RNBStatus rnb_probe_framework(
     const char *frameworkPath,
@@ -54,7 +70,7 @@ RNBStatus rnb_model_load(
     NSString * _Nullable * _Nullable outError
 );
 
-/// Evaluates the loaded model with ordered input and output IOSurface arrays.
+/// Evaluates the loaded model with ordered input and output IOSurface arrays (legacy NSValue wrapper).
 RNBStatus rnb_model_evaluate(
     RNBModelHandle *handle,
     NSArray<NSValue *> *inputSurfaces,
@@ -63,7 +79,19 @@ RNBStatus rnb_model_evaluate(
     NSString * _Nullable * _Nullable outError
 );
 
-/// Unloads the compiled model from the accelerator.
+/// Zero-allocation fast-path evaluation using raw `IOSurfaceRef` arrays, cached pre-mapped `_ANERequest`s,
+/// and direct `_ANEClient` evaluation (`doEvaluateDirectWithModel:`) with automatic safe fallback.
+RNBStatus rnb_model_evaluate_surfaces(
+    RNBModelHandle *handle,
+    const IOSurfaceRef _Nonnull * _Nullable inputSurfaces,
+    NSUInteger inputCount,
+    const IOSurfaceRef _Nonnull * _Nullable outputSurfaces,
+    NSUInteger outputCount,
+    unsigned int qos,
+    NSString * _Nullable * _Nullable outError
+);
+
+/// Unloads the compiled model from the accelerator and unmaps any cached IOSurface requests.
 RNBStatus rnb_model_unload(
     RNBModelHandle *handle,
     unsigned int qos,
@@ -72,5 +100,12 @@ RNBStatus rnb_model_unload(
 
 /// Releases the handle and optionally removes its temporary directory.
 void rnb_model_destroy(RNBModelHandle *handle, BOOL removeTempDir);
+
+/// Creates an `IOSurfaceSharedEvent` bridged from a `MTLSharedEventHandle`'s Mach port.
+/// Returns `nil` if unavailable.
+id _Nullable rnb_shared_event_from_mach_port(uint32_t machPort);
+
+/// Extracts the Mach port from an `MTLSharedEventHandle` object. Returns 0 if unavailable.
+uint32_t rnb_mach_port_from_mtl_shared_event_handle(id handle);
 
 NS_ASSUME_NONNULL_END

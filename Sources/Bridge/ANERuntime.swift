@@ -14,6 +14,16 @@ public enum PrivateFrameworkPath {
         "/System/Library/PrivateFrameworks/Espresso.framework/Espresso"
 }
 
+/// Silicon-level ANE metadata queried from `_ANEDeviceInfo`.
+public struct ANEDeviceInfo: Equatable, Sendable {
+    public let hasANE: Bool
+    public let numANEs: Int
+    public let numANECores: Int
+    public let boardType: Int64
+    public let architecture: String
+    public let subType: String
+}
+
 /// Helper for encoding MIL `BLOBFILE` payloads with the 128-byte header layout.
 public enum BlobFile {
     public static let headerSize = 128
@@ -33,6 +43,7 @@ public enum BlobFile {
         func align64(_ n: Int) -> Int { (n + 63) & ~63 }
 
         var offsets: [UInt64] = []
+        offsets.reserveCapacity(tensors.count)
         var totalBytes = fileHeaderSize
         for (idx, t) in tensors.enumerated() {
             offsets.append(UInt64(totalBytes))
@@ -77,10 +88,49 @@ public enum BlobFile {
         }
         return (data, offsets)
     }
+
+    /// Packs arbitrary pre-encoded binary chunks (e.g. fp16 + uint4 LUT indices) into a single `BLOBFILE`.
+    public static func encodeMultipleRaw(_ chunks: [Data]) -> (data: Data, offsets: [UInt64]) {
+        let fileHeaderSize = 64
+        let chunkHeaderSize = 64
+        func align64(_ n: Int) -> Int { (n + 63) & ~63 }
+
+        var offsets: [UInt64] = []
+        offsets.reserveCapacity(chunks.count)
+        var totalBytes = fileHeaderSize
+        for (idx, c) in chunks.enumerated() {
+            offsets.append(UInt64(totalBytes))
+            let advance = (idx + 1 < chunks.count) ? align64(c.count) : c.count
+            totalBytes += chunkHeaderSize + advance
+        }
+
+        var data = Data(count: totalBytes)
+        data.withUnsafeMutableBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            bytes[0] = 0x01
+            bytes[4] = 0x02
+            guard let dstBase = raw.baseAddress else { return }
+            for (idx, c) in chunks.enumerated() {
+                let chunkOff = Int(offsets[idx])
+                let payloadOff = chunkOff + chunkHeaderSize
+                raw.storeBytes(of: UInt32(0xDEADBEEF).littleEndian, toByteOffset: chunkOff + 0, as: UInt32.self)
+                bytes[chunkOff + 4] = 0x01
+                raw.storeBytes(of: UInt32(c.count).littleEndian, toByteOffset: chunkOff + 8, as: UInt32.self)
+                raw.storeBytes(of: UInt32(payloadOff).littleEndian, toByteOffset: chunkOff + 16, as: UInt32.self)
+                if !c.isEmpty {
+                    c.withUnsafeBytes { src in
+                        guard let srcBase = src.baseAddress else { return }
+                        dstBase.advanced(by: payloadOff).copyMemory(from: srcBase, byteCount: c.count)
+                    }
+                }
+            }
+        }
+        return (data, offsets)
+    }
 }
 
 /// Safe owning wrapper around a 1D byte-addressed `IOSurfaceRef`.
-public final class IOSurfaceBuffer {
+public final class IOSurfaceBuffer: @unchecked Sendable {
     public let surface: IOSurfaceRef
     public let byteCount: Int
 
@@ -111,10 +161,14 @@ public final class IOSurfaceBuffer {
         IOSurfaceLock(surface, [], nil)
         defer { IOSurfaceUnlock(surface, [], nil) }
         let base = IOSurfaceGetBaseAddress(surface)
-        base.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
-        values.withUnsafeBytes { src in
-            guard let srcBase = src.baseAddress else { return }
-            base.copyMemory(from: srcBase, byteCount: needed)
+        if needed > 0 {
+            values.withUnsafeBytes { src in
+                guard let srcBase = src.baseAddress else { return }
+                base.copyMemory(from: srcBase, byteCount: needed)
+            }
+        }
+        if needed < byteCount {
+            base.advanced(by: needed).initializeMemory(as: UInt8.self, repeating: 0, count: byteCount - needed)
         }
     }
 
@@ -127,9 +181,11 @@ public final class IOSurfaceBuffer {
         defer { IOSurfaceUnlock(surface, .readOnly, nil) }
         let base = IOSurfaceGetBaseAddress(surface)
         var out = [Float](repeating: 0, count: count)
-        out.withUnsafeMutableBytes { dst in
-            guard let dstBase = dst.baseAddress else { return }
-            dstBase.copyMemory(from: base, byteCount: needed)
+        if needed > 0 {
+            out.withUnsafeMutableBytes { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                dstBase.copyMemory(from: base, byteCount: needed)
+            }
         }
         return out
     }
@@ -154,10 +210,10 @@ public final class IOSurfaceBuffer {
         guard needed <= byteCount else {
             throw .bufferSizeMismatch(expected: byteCount, actual: needed)
         }
+        if values.isEmpty { return }
         IOSurfaceLock(surface, [], nil)
         defer { IOSurfaceUnlock(surface, [], nil) }
         let base = IOSurfaceGetBaseAddress(surface)
-        if values.isEmpty { return }
         values.withUnsafeBufferPointer { src in
             guard let srcPtr = src.baseAddress else { return }
             var srcBuf = vImage_Buffer(
@@ -176,39 +232,115 @@ public final class IOSurfaceBuffer {
         }
     }
 
-    public func readFloat16AsFloat32(count: Int) throws(BridgeError) -> [Float] {
+    /// Zero-allocation write of `count` FP32 elements into FP16 IOSurface memory.
+    public func writeFloat16(from srcPtr: UnsafePointer<Float>, count: Int) throws(BridgeError) {
         let needed = count * MemoryLayout<UInt16>.stride
         guard needed <= byteCount else {
             throw .bufferSizeMismatch(expected: byteCount, actual: needed)
         }
+        if count == 0 { return }
+        IOSurfaceLock(surface, [], nil)
+        defer { IOSurfaceUnlock(surface, [], nil) }
+        let base = IOSurfaceGetBaseAddress(surface)
+        var srcBuf = vImage_Buffer(
+            data: UnsafeMutableRawPointer(mutating: srcPtr),
+            height: 1,
+            width: vImagePixelCount(count),
+            rowBytes: count * MemoryLayout<Float>.stride
+        )
+        var dstBuf = vImage_Buffer(
+            data: base,
+            height: 1,
+            width: vImagePixelCount(count),
+            rowBytes: needed
+        )
+        vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0)
+    }
+
+    /// Zero-allocation read of `count` FP16 elements directly into a caller-provided FP32 buffer.
+    public func readFloat16AsFloat32(into dstPtr: UnsafeMutablePointer<Float>, count: Int) throws(BridgeError) {
+        let needed = count * MemoryLayout<UInt16>.stride
+        guard needed <= byteCount else {
+            throw .bufferSizeMismatch(expected: byteCount, actual: needed)
+        }
+        if count == 0 { return }
         IOSurfaceLock(surface, .readOnly, nil)
         defer { IOSurfaceUnlock(surface, .readOnly, nil) }
         let base = IOSurfaceGetBaseAddress(surface)
+        var srcBuf = vImage_Buffer(
+            data: base,
+            height: 1,
+            width: vImagePixelCount(count),
+            rowBytes: needed
+        )
+        var dstBuf = vImage_Buffer(
+            data: dstPtr,
+            height: 1,
+            width: vImagePixelCount(count),
+            rowBytes: count * MemoryLayout<Float>.stride
+        )
+        vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+    }
+
+    public func readFloat16AsFloat32(count: Int) throws(BridgeError) -> [Float] {
         var out = [Float](repeating: 0, count: count)
         if count == 0 { return out }
+        var readErr: BridgeError?
         out.withUnsafeMutableBufferPointer { dst in
             guard let dstPtr = dst.baseAddress else { return }
-            var srcBuf = vImage_Buffer(
-                data: base,
-                height: 1,
-                width: vImagePixelCount(count),
-                rowBytes: needed
-            )
-            var dstBuf = vImage_Buffer(
-                data: dstPtr,
-                height: 1,
-                width: vImagePixelCount(count),
-                rowBytes: count * MemoryLayout<Float>.stride
-            )
-            vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+            do throws(BridgeError) {
+                try readFloat16AsFloat32(into: dstPtr, count: count)
+            } catch {
+                readErr = error
+            }
         }
+        if let readErr { throw readErr }
         return out
+    }
+
+    /// Provides direct zero-copy mutable access to the locked FP16 backing store.
+    public func withUnsafeMutableFloat16Pointer<R>(_ body: (UnsafeMutablePointer<Float16>, Int) throws -> R) rethrows -> R {
+        IOSurfaceLock(surface, [], nil)
+        defer { IOSurfaceUnlock(surface, [], nil) }
+        let ptr = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: Float16.self)
+        return try body(ptr, byteCount / MemoryLayout<Float16>.stride)
+    }
+
+    /// Provides direct zero-copy read-only access to the locked FP16 backing store.
+    public func withUnsafeFloat16Pointer<R>(_ body: (UnsafePointer<Float16>, Int) throws -> R) rethrows -> R {
+        IOSurfaceLock(surface, .readOnly, nil)
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let ptr = UnsafePointer(IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: Float16.self))
+        return try body(ptr, byteCount / MemoryLayout<Float16>.stride)
     }
 }
 
 /// Door 1 (`AppleNeuralEngine.framework`) runtime probe and compiled program handle.
 public enum ANEBridge {
-    public static let defaultQoS: UInt32 = 21
+    /// `QOS_CLASS_USER_INTERACTIVE` (33 -> ANE hardware queueIndex=3, priority=3; vs legacy 21 -> queueIndex=5 Utility).
+    public static let defaultQoS: UInt32 = 33
+
+    /// Queries ANE silicon metadata (`numANEs`, `numANECores`, `architecture`, `subType`) via `_ANEDeviceInfo`.
+    public static func deviceInfo(
+        frameworkPath: String = PrivateFrameworkPath.appleNeuralEngine
+    ) -> ANEDeviceInfo? {
+        var raw = RNBDeviceInfo()
+        guard rnb_query_device_info(frameworkPath, &raw) == .OK else { return nil }
+        let arch = withUnsafePointer(to: raw.architecture) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
+        }
+        let sub = withUnsafePointer(to: raw.subType) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
+        }
+        return ANEDeviceInfo(
+            hasANE: raw.hasANE.boolValue,
+            numANEs: Int(raw.numANEs),
+            numANECores: Int(raw.numANECores),
+            boardType: raw.boardType,
+            architecture: arch,
+            subType: sub
+        )
+    }
 
     /// Dynamically loads the framework and verifies required classes and selectors exist.
     public static func verifyAvailability(
@@ -260,7 +392,7 @@ public enum ANEBridge {
 }
 
 /// Compiled Door 1 in-memory model. Always unloads and cleans up its temp directory on deinit.
-public final class ANEModel {
+public final class ANEModel: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let qos: UInt32
     private var isLoaded = false
@@ -302,10 +434,39 @@ public final class ANEModel {
     public func evaluate(inputs: [IOSurfaceBuffer], outputs: [IOSurfaceBuffer]) throws(BridgeError) {
         guard let handle else { throw .invalidState(detail: "Model handle released") }
         guard isLoaded else { throw .invalidState(detail: "Model must be loaded before evaluate") }
-        let inVals = inputs.map { NSValue(pointer: Unmanaged.passUnretained($0.surface).toOpaque()) }
-        let outVals = outputs.map { NSValue(pointer: Unmanaged.passUnretained($0.surface).toOpaque()) }
+        let nIn = inputs.count
+        let nOut = outputs.count
         var err: NSString?
-        let status = rnb_model_evaluate(handle, inVals, outVals, qos, &err)
+        let status: RNBStatus = withUnsafeTemporaryAllocation(of: Unmanaged<IOSurfaceRef>.self, capacity: max(1, nIn)) { inBuf in
+            for i in 0..<nIn { inBuf.initializeElement(at: i, to: Unmanaged.passUnretained(inputs[i].surface)) }
+            defer { inBuf.deinitialize() }
+            return withUnsafeTemporaryAllocation(of: Unmanaged<IOSurfaceRef>.self, capacity: max(1, nOut)) { outBuf in
+                for i in 0..<nOut { outBuf.initializeElement(at: i, to: Unmanaged.passUnretained(outputs[i].surface)) }
+                defer { outBuf.deinitialize() }
+                let inPtr: UnsafePointer<Unmanaged<IOSurfaceRef>>? = nIn > 0 ? UnsafePointer(inBuf.baseAddress) : nil
+                let outPtr: UnsafePointer<Unmanaged<IOSurfaceRef>>? = nOut > 0 ? UnsafePointer(outBuf.baseAddress) : nil
+                return rnb_model_evaluate_surfaces(
+                    handle,
+                    inPtr, UInt(nIn),
+                    outPtr, UInt(nOut),
+                    qos,
+                    &err
+                )
+            }
+        }
+        guard status == .OK else {
+            throw ANEBridge.mapStatus(status, frameworkPath: "", missing: nil, detail: err as String?)
+        }
+    }
+
+    /// Ultra-fast 1-input, 1-output convenience overload (zero array allocation on caller side).
+    public func evaluate(input: IOSurfaceBuffer, output: IOSurfaceBuffer) throws(BridgeError) {
+        guard let handle else { throw .invalidState(detail: "Model handle released") }
+        guard isLoaded else { throw .invalidState(detail: "Model must be loaded before evaluate") }
+        var inSurf = Unmanaged.passUnretained(input.surface)
+        var outSurf = Unmanaged.passUnretained(output.surface)
+        var err: NSString?
+        let status = rnb_model_evaluate_surfaces(handle, &inSurf, 1, &outSurf, 1, qos, &err)
         guard status == .OK else {
             throw ANEBridge.mapStatus(status, frameworkPath: "", missing: nil, detail: err as String?)
         }
