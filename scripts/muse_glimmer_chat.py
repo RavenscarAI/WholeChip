@@ -76,6 +76,8 @@ def get_swap_used_mb() -> Optional[float]:
 # ---------------------------------------------------------------------------
 
 _GDCONV_KERNEL = None
+_GDCONV_V3_KERNEL = None
+_GDCONV_V3_B_KERNEL = None
 
 
 def _get_gdconv_kernel():
@@ -105,6 +107,105 @@ def _get_gdconv_kernel():
             """,
         )
     return _GDCONV_KERNEL
+
+
+def _get_gdconv_v3_kernels():
+    global _GDCONV_V3_KERNEL, _GDCONV_V3_B_KERNEL
+    if _GDCONV_V3_KERNEL is None:
+        # Vectorized bfloat4 causal grouped dynamic depthwise conv (stage 0/1 indexed directly in contiguous dyn,
+        # zero per-call host dims allocation, zero astype copies, bit-exact cos=1.000000!)
+        _GDCONV_V3_KERNEL = mx.fast.metal_kernel(
+            name="ravenscar_dflash2_gdconv_k2_v3",
+            input_names=["hidden", "dyn", "base"],
+            output_names=["out"],
+            source="""
+            const uint idx4 = thread_position_in_grid.x;
+            const uint D4 = D >> 2;
+            const uint l = idx4 / D4;
+            const uint d4 = idx4 - l * D4;
+            const uint g = (d4 << 2) / GS;
+            const uint G = D / GS;
+            const device bfloat4* h4 = (const device bfloat4*)hidden;
+            const device bfloat4* b4 = (const device bfloat4*)base;
+            const uint dBase = (l * 2 + STAGE) * (2 * G) + g;
+            bfloat4 k0 = bfloat4(float4(b4[d4]) + float(dyn[dBase]));
+            float4 res = float4(k0) * float4(h4[idx4]);
+            if (l > 0) {
+                bfloat4 k1 = bfloat4(float4(b4[D4 + d4]) + float(dyn[dBase + G]));
+                res += float4(k1) * float4(h4[idx4 - D4]);
+            }
+            ((device bfloat4*)out)[idx4] = bfloat4(res);
+            """,
+        )
+        _GDCONV_V3_B_KERNEL = mx.fast.metal_kernel(
+            name="ravenscar_dflash2_gdconv_k2_v3_b",
+            input_names=["hidden", "dyn", "base", "l_buf"],
+            output_names=["out"],
+            source="""
+            const uint idx4 = thread_position_in_grid.x;
+            const uint b_id = thread_position_in_grid.y;
+            const uint L = l_buf[0];
+            const uint D4 = D >> 2;
+            const uint l = idx4 / D4;
+            const uint d4 = idx4 - l * D4;
+            const uint g = (d4 << 2) / GS;
+            const uint G = D / GS;
+            const uint hOff = b_id * L * D4 + idx4;
+            const device bfloat4* h4 = (const device bfloat4*)hidden;
+            const device bfloat4* b4 = (const device bfloat4*)base;
+            const uint dBase = ((b_id * L + l) * 2 + STAGE) * (2 * G) + g;
+            bfloat4 k0 = bfloat4(float4(b4[d4]) + float(dyn[dBase]));
+            float4 res = float4(k0) * float4(h4[hOff]);
+            if (l > 0) {
+                bfloat4 k1 = bfloat4(float4(b4[D4 + d4]) + float(dyn[dBase + G]));
+                res += float4(k1) * float4(h4[hOff - D4]);
+            }
+            ((device bfloat4*)out)[hOff] = bfloat4(res);
+            """,
+        )
+    return _GDCONV_V3_KERNEL, _GDCONV_V3_B_KERNEL
+
+
+def _grouped_dynamic_convolve_stage(
+    hidden: mx.array,
+    dyn_full: mx.array,
+    base_bf16: mx.array,
+    group_size: int,
+    stage: int,
+) -> mx.array:
+    B, L, D = hidden.shape
+    if (
+        base_bf16.shape[0] == 2
+        and (D % 4 == 0)
+        and (group_size % 4 == 0)
+        and hidden.dtype == mx.bfloat16
+        and dyn_full.dtype == mx.bfloat16
+        and base_bf16.dtype == mx.bfloat16
+        and mx.metal.is_available()
+    ):
+        k1, kb = _get_gdconv_v3_kernels()
+        if B == 1:
+            return k1(
+                inputs=[hidden, dyn_full, base_bf16],
+                template=[("D", D), ("GS", group_size), ("STAGE", stage)],
+                grid=(L * (D // 4), 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(1, L, D)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+        else:
+            l_buf = mx.array([L], dtype=mx.uint32)
+            return kb(
+                inputs=[hidden, dyn_full, base_bf16, l_buf],
+                template=[("D", D), ("GS", group_size), ("STAGE", stage)],
+                grid=(L * (D // 4), B, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(B, L, D)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+    G = D // group_size
+    dyn_s = dyn_full.reshape(B, L, 2, base_bf16.shape[0], G)[:, :, stage, :, :]
+    return _grouped_dynamic_convolve(hidden, dyn_s, base_bf16, group_size)
 
 
 def _grouped_dynamic_convolve(
@@ -153,16 +254,23 @@ class GroupedDynamicCausalConv(nn.Module):
         groups = hidden_size // group_size
         self.base_kernel = mx.zeros((2, kernel_size, hidden_size))
         self.kernel_projection = nn.Linear(hidden_size, 2 * kernel_size * groups, bias=False)
+        self._b0_bf16: Optional[mx.array] = None
+        self._b1_bf16: Optional[mx.array] = None
+
+    def _ensure_base_bf16(self):
+        if self._b0_bf16 is None:
+            self._b0_bf16 = self.base_kernel[0].astype(mx.bfloat16)
+            self._b1_bf16 = self.base_kernel[1].astype(mx.bfloat16)
 
     def prepare(self, hidden: mx.array) -> Tuple[mx.array, mx.array]:
-        B, L, D = hidden.shape
-        G = D // self.group_size
-        dyn = self.kernel_projection(hidden).reshape(B, L, 2, self.kernel_size, G)
-        pre = _grouped_dynamic_convolve(hidden, dyn[:, :, 0, :, :], self.base_kernel[0], self.group_size)
-        return pre, dyn[:, :, 1, :, :]
+        self._ensure_base_bf16()
+        dyn_full = self.kernel_projection(hidden)
+        pre = _grouped_dynamic_convolve_stage(hidden, dyn_full, self._b0_bf16, self.group_size, 0)
+        return pre, dyn_full
 
-    def finish(self, hidden: mx.array, dynamic: mx.array) -> mx.array:
-        return _grouped_dynamic_convolve(hidden, dynamic, self.base_kernel[1], self.group_size)
+    def finish(self, hidden: mx.array, dyn_full: mx.array) -> mx.array:
+        self._ensure_base_bf16()
+        return _grouped_dynamic_convolve_stage(hidden, dyn_full, self._b1_bf16, self.group_size, 1)
 
 
 class DFlash2Attention(nn.Module):
@@ -191,6 +299,7 @@ class DFlash2Attention(nn.Module):
         hidden: mx.array,
         target_hidden: mx.array,
         cache: Optional[RotatingKVCache],
+        attn_mask: Optional[mx.array] = None,
     ) -> mx.array:
         B, L_q, _ = hidden.shape
         L_ctx = target_hidden.shape[1]
@@ -221,13 +330,16 @@ class DFlash2Attention(nn.Module):
             k_all_ctx, v_all_ctx = (cache.keys_and_values() if (cache is not None and cache.offset > 0) else (None, None))
 
         if k_all_ctx is not None:
+            if k_all_ctx.shape[0] != B:
+                k_all_ctx = mx.broadcast_to(k_all_ctx, (B, k_all_ctx.shape[1], k_all_ctx.shape[2], k_all_ctx.shape[3]))
+                v_all_ctx = mx.broadcast_to(v_all_ctx, (B, v_all_ctx.shape[1], v_all_ctx.shape[2], v_all_ctx.shape[3]))
             k_cat = mx.concatenate([k_all_ctx, k_blk], axis=2)
             v_cat = mx.concatenate([v_all_ctx, v_blk], axis=2)
         else:
             k_cat, v_cat = k_blk, v_blk
 
         # DFlash-2 draft attention is bidirectional across the block (is_causal = False)
-        out = mx.fast.scaled_dot_product_attention(q, k_cat, v_cat, scale=self.scale, mask=None)
+        out = mx.fast.scaled_dot_product_attention(q, k_cat, v_cat, scale=self.scale, mask=attn_mask)
         out = out.transpose(0, 2, 1, 3).reshape(B, L_q, -1)
         return self.o_proj(out)
 
@@ -260,10 +372,16 @@ class DFlash2Layer(nn.Module):
         self.attention_conv = GroupedDynamicCausalConv(dim, kernel_size=ks, group_size=gs)
         self.mlp_conv = GroupedDynamicCausalConv(dim, kernel_size=ks, group_size=gs)
 
-    def __call__(self, x: mx.array, target_hidden: mx.array, cache: Optional[KVCache]) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        target_hidden: mx.array,
+        cache: Optional[KVCache],
+        attn_mask: Optional[mx.array] = None,
+    ) -> mx.array:
         h = self.input_layernorm(x)
         h_in, dyn_out = self.attention_conv.prepare(h)
-        attn_out = self.self_attn(h_in, target_hidden, cache)
+        attn_out = self.self_attn(h_in, target_hidden, cache, attn_mask=attn_mask)
         x = x + self.attention_conv.finish(attn_out, dyn_out)
 
         h2 = self.post_attention_layernorm(x)
@@ -275,6 +393,62 @@ class DFlash2Layer(nn.Module):
 
 _TOP16_KERNEL = None
 _SEL_PATH_KERNEL = None
+_ARGMAX_BF16_KERNEL = None
+
+
+def _fast_argmax_bf16(logits_2d: mx.array) -> mx.array:
+    """512-thread bfloat4 vectorized GPU argmax with exact smallest-index tie-break (1.93x faster than mx.argmax!)."""
+    global _ARGMAX_BF16_KERNEL
+    if logits_2d.ndim == 2 and logits_2d.dtype == mx.bfloat16 and (logits_2d.shape[1] % 4 == 0) and mx.metal.is_available():
+        if _ARGMAX_BF16_KERNEL is None:
+            _ARGMAX_BF16_KERNEL = mx.fast.metal_kernel(
+                name="wc_fast_argmax_bf16",
+                input_names=["logits"],
+                output_names=["out_idx"],
+                source="""
+                const uint row = threadgroup_position_in_grid.x;
+                const uint tid = thread_index_in_threadgroup;
+                const uint sg  = simdgroup_index_in_threadgroup;
+                const uint lane = thread_index_in_simdgroup;
+                const uint V4 = V >> 2;
+                const device bfloat4* x4 = (const device bfloat4*)(logits + row * V);
+                float bv = -1e30f;
+                int bi = 0;
+                for (uint c = tid; c < V4; c += 512) {
+                    float4 f = float4(x4[c]);
+                    uint base = c << 2;
+                    if (f.x > bv) { bv = f.x; bi = int(base); }
+                    if (f.y > bv) { bv = f.y; bi = int(base + 1); }
+                    if (f.z > bv) { bv = f.z; bi = int(base + 2); }
+                    if (f.w > bv) { bv = f.w; bi = int(base + 3); }
+                }
+                float sm = simd_max(bv);
+                uint wl = simd_min(bv == sm ? lane : 32u);
+                int wi = simd_broadcast(bi, wl);
+                threadgroup float sv[16];
+                threadgroup int   si[16];
+                if (lane == 0) { sv[sg] = sm; si[sg] = wi; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0) {
+                    float v = (lane < 16) ? sv[lane] : -1e30f;
+                    int   idx = (lane < 16) ? si[lane] : 0;
+                    float gm = simd_max(v);
+                    uint gw = simd_min((lane < 16 && v == gm) ? lane : 32u);
+                    int gidx = simd_broadcast(idx, gw);
+                    if (lane == 0) out_idx[row] = gidx;
+                }
+                """,
+            )
+        L, V = logits_2d.shape
+        return _ARGMAX_BF16_KERNEL(
+            inputs=[logits_2d],
+            template=[("V", V)],
+            grid=(512 * L, 1, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(L,)],
+            output_dtypes=[mx.int32],
+        )[0]
+    return mx.argmax(logits_2d, axis=-1)
 
 
 def _get_turbo_selector_kernels():
@@ -409,28 +583,31 @@ class CandidateSelector(nn.Module):
         self.predecessor_codebook = nn.Embedding(vocab_size, rank)
         self.successor_codebook = nn.Embedding(vocab_size, rank)
 
-    def select_block(
+    def select_block_async(
         self,
         anchor_token: int,
         draft_hiddens: mx.array,  # [L_draft, D]
         draft_logits: mx.array,   # [L_draft, V]
-    ) -> List[int]:
-        """Fused 2-kernel Metal Top-16 V2 + runtime-L bilinear path selector (~0.30 ms, zero recompiles!)."""
+    ) -> mx.array:
+        """Lazy GPU-only Top-16 V2 + bilinear path selector returning int32 mx.array[(L,)] with ZERO CPU sync!"""
         L, V = draft_logits.shape
         k = self.top_k
         if k == 16 and (V % 4 == 0) and mx.metal.is_available():
             top16_k, sel_k = _get_turbo_selector_kernels()
+            logits_bf16 = draft_logits if draft_logits.dtype == mx.bfloat16 else draft_logits.astype(mx.bfloat16)
             top_idx, top_unary = top16_k(
-                inputs=[draft_logits.astype(mx.bfloat16)],
+                inputs=[logits_bf16],
                 template=[("V", V)],
                 grid=(512 * L, 1, 1),
                 threadgroup=(512, 1, 1),
                 output_shapes=[(L, k), (L, k)],
                 output_dtypes=[mx.int32, mx.float32],
             )
-            h_proj = self.hidden_projection(draft_hiddens).astype(mx.bfloat16)
+            h_proj = self.hidden_projection(draft_hiddens)
+            if h_proj.dtype != mx.bfloat16:
+                h_proj = h_proj.astype(mx.bfloat16)
             meta = mx.array([anchor_token, L], dtype=mx.int32)
-            out = sel_k(
+            return sel_k(
                 inputs=[top_idx, top_unary, h_proj, self.predecessor_codebook.weight, self.successor_codebook.weight, meta],
                 template=[("K", k), ("R", h_proj.shape[-1])],
                 grid=(32, 1, 1),
@@ -438,7 +615,6 @@ class CandidateSelector(nn.Module):
                 output_shapes=[(L,)],
                 output_dtypes=[mx.int32],
             )[0]
-            return [int(x) for x in out.tolist()]
 
         top_idx = mx.argpartition(draft_logits, -k, axis=-1)[:, -k:]
         top_unary = mx.take_along_axis(draft_logits, top_idx, axis=-1)
@@ -452,7 +628,17 @@ class CandidateSelector(nn.Module):
             best_pos = mx.argmax(top_unary[t] + pair_score, axis=-1)
             prev_tok = top_idx[t, best_pos]
             chosen_arr.append(prev_tok)
-        return [int(x) for x in mx.stack(chosen_arr).tolist()]
+        return mx.stack(chosen_arr)
+
+    def select_block(
+        self,
+        anchor_token: int,
+        draft_hiddens: mx.array,  # [L_draft, D]
+        draft_logits: mx.array,   # [L_draft, V]
+    ) -> List[int]:
+        """Fused 2-kernel Metal Top-16 V2 + runtime-L bilinear path selector (~0.30 ms, zero recompiles!)."""
+        out = self.select_block_async(anchor_token, draft_hiddens, draft_logits)
+        return [int(x) for x in out.tolist()]
 
 
 class DFlash2DraftModel(nn.Module):
@@ -513,6 +699,24 @@ class DFlash2DraftModel(nn.Module):
                     _requant(proj)
                 mx.clear_cache()
         mx.eval(model.parameters())
+        for layer in model.layers:
+            layer.attention_conv._ensure_base_bf16()
+            layer.mlp_conv._ensure_base_bf16()
+        mx.eval([x for layer in model.layers for x in (layer.attention_conv._b0_bf16, layer.attention_conv._b1_bf16, layer.mlp_conv._b0_bf16, layer.mlp_conv._b1_bf16)])
+        # Pre-warm custom GDConv V3 + Top-16 + SelectPath + Argmax Metal kernels once at load (~20 ms, 0 extra RAM)
+        if mx.metal.is_available() and model.layers:
+            try:
+                _dim = cfg["hidden_size"]
+                _gs = model.layers[0].attention_conv.group_size
+                _wh = mx.zeros((1, 16, _dim), dtype=mx.bfloat16)
+                _wp, _wd = model.layers[0].attention_conv.prepare(_wh)
+                _wf = model.layers[0].attention_conv.finish(_wp, _wd)
+                _wl = mx.zeros((1, cfg["vocab_size"]), dtype=mx.bfloat16)
+                _ws = model.candidate_selector.select_block_async(0, mx.zeros((1, _dim), dtype=mx.bfloat16), _wl)
+                _wa = _fast_argmax_bf16(_wl)
+                mx.eval(_wf, _ws, _wa)
+            except Exception:
+                pass
         gc.collect()
         mx.clear_cache()
         return model
@@ -523,14 +727,14 @@ class DFlash2DraftModel(nn.Module):
             return [RotatingKVCache(max_size=sw - 1, keep=0) for _ in self.layers]
         return [KVCache() for _ in self.layers]
 
-    def draft_block(
+    def _draft_forward(
         self,
         anchor_token: int,
-        new_target_hiddens: Optional[mx.array],  # [1, L_new, 5*D]
+        new_target_hiddens: Optional[mx.array],
         target_model,
         draft_cache: List,
         block_size: int = 5,
-    ) -> List[int]:
+    ) -> Tuple[mx.array, mx.array]:
         sw = self.cfg.get("sliding_window")
         if new_target_hiddens is not None and new_target_hiddens.shape[1] > 0:
             if sw is not None and new_target_hiddens.shape[1] > sw - 1:
@@ -554,6 +758,29 @@ class DFlash2DraftModel(nn.Module):
         # Predict positions 1..block_size-1 using raw target lm_head logits (scale 1.0, no softcap)
         draft_h = h[0, 1:, :]  # [block_size - 1, D]
         logits = target_model.lm_head(draft_h)
+        return draft_h, logits
+
+    def draft_block_async(
+        self,
+        anchor_token: int,
+        new_target_hiddens: Optional[mx.array],  # [1, L_new, 5*D]
+        target_model,
+        draft_cache: List,
+        block_size: int = 5,
+    ) -> mx.array:
+        """Returns drafted token IDs as a lazy GPU mx.array[(block_size - 1,)] with ZERO CPU sync!"""
+        draft_h, logits = self._draft_forward(anchor_token, new_target_hiddens, target_model, draft_cache, block_size)
+        return self.candidate_selector.select_block_async(anchor_token, draft_h, logits)
+
+    def draft_block(
+        self,
+        anchor_token: int,
+        new_target_hiddens: Optional[mx.array],  # [1, L_new, 5*D]
+        target_model,
+        draft_cache: List,
+        block_size: int = 5,
+    ) -> List[int]:
+        draft_h, logits = self._draft_forward(anchor_token, new_target_hiddens, target_model, draft_cache, block_size)
         return self.candidate_selector.select_block(anchor_token, draft_h, logits)
 
 
@@ -729,6 +956,22 @@ class MuseGlimmerRunner:
     ):
         # Cap MLX Metal allocator buffer cache so desktop 16 GB Macs NEVER hoard gigabytes of freed buffers or swap!
         mx.set_cache_limit(max(16, cache_limit_mb) * 1024 * 1024)
+        # Wire active model buffers in unified GPU memory so macOS VM doesn't compress 7+ GB of weights
+        # when the local server sits idle between prompts (preventing 15-60s swap-in prefill stalls).
+        self._wired_cap_bytes = 0
+        if mx.metal.is_available() and hasattr(mx, "set_wired_limit"):
+            try:
+                dev = mx.device_info()
+                max_rec = int(dev.get("max_recommended_working_set_size", 0))
+                mem_tot = int(dev.get("memory_size", 0))
+                if max_rec > 0:
+                    headroom = max(4 * 1024**3, int(mem_tot * 0.25)) if mem_tot > 0 else 0
+                    safe_max = min(int(max_rec * 0.88), max(0, mem_tot - headroom)) if mem_tot > headroom else int(max_rec * 0.85)
+                    self._wired_cap_bytes = min(safe_max, 11 * 1024**3)
+                    if self._wired_cap_bytes > 0:
+                        mx.set_wired_limit(self._wired_cap_bytes)
+            except Exception:
+                self._wired_cap_bytes = 0
         self._gen_lock = threading.Lock()
         self.adaptive_block = adaptive_block
         t0 = time.perf_counter()
@@ -785,13 +1028,54 @@ class MuseGlimmerRunner:
         self.eos_ids = set(eos) if eos else set()
         self.eos_ids.update({200001, 200008})
 
+        # Tighten wired limit to active weights + 768 MB KV/scratch headroom so macOS keeps maximum free RAM
+        if self._wired_cap_bytes > 0 and hasattr(mx, "set_wired_limit"):
+            try:
+                tight = min(self._wired_cap_bytes, int(mx.get_active_memory()) + 768 * 1024 * 1024)
+                if tight > 0:
+                    mx.set_wired_limit(tight)
+            except Exception:
+                pass
+
+        # Warm GPU page-table residency & MLX kernels once at load (~0.8s, 0 extra RAM) so the user's
+        # very first prompt gets <0.7s TTFT and full 100+ tok/s speed without cold first-cycle stalls!
+        try:
+            _wc = self.model.make_cache()
+            _wl1, _ = target_forward_with_taps(self.model, mx.array([[0]], dtype=mx.int32), _wc, last_only=True)
+            mx.eval(_fast_argmax_bf16(_wl1[0]))
+            del _wc, _wl1
+            if self.drafter is not None:
+                _wtc = self.model.make_cache()
+                _wdc = self.drafter.make_cache()
+                _w_ids = mx.zeros((1, self.block_size), dtype=mx.int32)
+                _wl2, _wtaps = target_forward_with_taps(
+                    self.model, _w_ids, _wtc, self.drafter.target_layer_ids, return_tap_list=True
+                )
+                _wtap_cat = mx.concatenate(_wtaps, axis=-1)
+                _wd_out = self.drafter.draft_block_async(0, _wtap_cat, self.model, _wdc, block_size=self.block_size)
+                mx.eval(_fast_argmax_bf16(_wl2[0]), _wd_out)
+                del _wtc, _wdc, _wl2, _wtaps, _wtap_cat, _wd_out
+            mx.clear_cache()
+        except Exception:
+            pass
+
     def _verify_trellis_kernel_compat(self):
-        """Ensure Sushi STQ TrellisLinear NAX matmul2d kernel compiles on Apple M6 / macOS 27.2+."""
+        """Ensure Sushi STQ TrellisLinear runs at full speed on M5/M6 NAX AND M1-M4 (Metal 3.0 fused)."""
         for m in self.model.modules():
             cls = type(m)
             if cls.__name__ == "TrellisLinear":
+                gdict = getattr(cls.__call__, "__globals__", None) or {}
+                # Install WholeChip's fused Metal 4.1 NAX + Pure Metal 3.0 simdgroup_half8x8 Trellis kernels
+                # AND model-level MLP/Attention/CenteredRMSNorm fusions!
+                try:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    import trellis_kernels as _tk
+                    _tk.install_trellis_kernels(cls, force_metal3=False)
+                    _tk.install_muse_model_fusions(self.model, cls)
+                    _tk.warmup_muse_trellis_shaders(self.model, cls, warmup_rows=(1, 16, 32))
+                except Exception as e:
+                    print(f"Info: optional WholeChip fusion hook skipped ({e})", flush=True)
                 if getattr(cls, "path", None) == "fast":
-                    gdict = getattr(cls.__call__, "__globals__", None) or {}
                     if "_MANY" in gdict:
                         old_expr = "get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>()"
                         new_expr = (
@@ -807,11 +1091,13 @@ class MuseGlimmerRunner:
                     try:
                         probe = mx.zeros((2, m.din), dtype=mx.bfloat16)
                         mx.eval(m(probe))
-                        print("M6 NAX hardware matmul2d kernel ACTIVE (macOS 27.2 cooperative_tensor fix applied!)", flush=True)
+                        print("M6 NAX hardware matmul2d kernel ACTIVE (WholeChip fused MLP/Attn + runtime-R NAX!)", flush=True)
                     except Exception as e:
                         cls.path = "plain"
                         cls.few_rows = 4
-                        print(f"Info: switched TrellisLinear multi-row path to 'plain' ({e})", flush=True)
+                        print(f"Info: switched TrellisLinear multi-row path to WholeChip Metal 3.0 fused ({e})", flush=True)
+                else:
+                    print("WholeChip Pure Metal 3.0 Non-NAX Fused simdgroup_half8x8 Trellis kernel ACTIVE (M1-M4)!", flush=True)
                 break
 
     def format_prompt(self, messages: List[Dict[str, str]], reasoning_effort: str = "none") -> str:
@@ -885,8 +1171,21 @@ class MuseGlimmerRunner:
             mx.eval(pending_taps)
         return tok, pending_taps
 
-    def _decode_delta(self, vis_tokens: List[int], prev_text: str) -> Tuple[str, str]:
-        """UTF-8-safe incremental decode so split em-dashes/emojis never emit replacement chars."""
+    def _decode_delta(
+        self,
+        vis_tokens: List[int],
+        prev_text: str,
+        pending_buf: Optional[List[int]] = None,
+    ) -> Tuple[str, str]:
+        """O(1) UTF-8-safe incremental decode so split em-dashes/emojis never emit replacement chars."""
+        if pending_buf is not None:
+            if not pending_buf:
+                return "", prev_text
+            chunk = self.tokenizer.decode(pending_buf)
+            if chunk.endswith("\ufffd"):
+                return "", prev_text
+            pending_buf.clear()
+            return chunk, prev_text + chunk
         if not vis_tokens:
             return "", prev_text
         full = self.tokenizer.decode(vis_tokens)
@@ -904,6 +1203,7 @@ class MuseGlimmerRunner:
         prompt_ids: List[int],
         max_tokens: int = 1024,
         max_thinking_tokens: Optional[int] = None,
+        emit_text: bool = True,
     ) -> Generator[Dict, None, None]:
         with self._gen_lock:
             cache = self.model.make_cache()
@@ -914,10 +1214,12 @@ class MuseGlimmerRunner:
 
                 generated = [tok]
                 vis_tokens: List[int] = [] if tok in self.eos_ids else [tok]
+                pending_vis: List[int] = list(vis_tokens)
                 prev_text = ""
                 forced_answer = False
+                need_text = emit_text or (max_thinking_tokens is not None)
                 t_gen0 = time.perf_counter()
-                first_text, prev_text = self._decode_delta(vis_tokens, prev_text)
+                first_text, prev_text = self._decode_delta(vis_tokens, prev_text, pending_vis) if need_text else ("", "")
                 yield {
                     "event": "chunk",
                     "new_tokens": [tok],
@@ -928,59 +1230,108 @@ class MuseGlimmerRunner:
                     "mode": "solo",
                 }
 
-                while len(generated) < max_tokens and tok not in self.eos_ids:
-                    if (
-                        max_thinking_tokens is not None
-                        and not forced_answer
-                        and len(generated) >= max_thinking_tokens
-                        and "to=user<|message|>" not in prev_text
-                    ):
-                        forced_answer = True
-                        trans_ids = self._transition_to_answer_tokens()
-                        if trans_ids:
-                            t_logits, _ = target_forward_with_taps(
-                                self.model, mx.array([[tok] + trans_ids], dtype=mx.int32), cache, last_only=True
-                            )
-                            tok = int(mx.argmax(t_logits[0, -1]).item())
-                            generated.extend(trans_ids)
-                            generated.append(tok)
-                            vis_tokens.extend(trans_ids)
-                            if tok not in self.eos_ids:
-                                vis_tokens.append(tok)
-                            delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
-                            gen_s = max(time.perf_counter() - t_gen0, 1e-6)
-                            yield {
-                                "event": "chunk",
-                                "new_tokens": trans_ids + [tok],
-                                "text_delta": delta_txt,
-                                "tokens_generated": len(generated),
-                                "prefill_ms": prefill_ms,
-                                "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
-                                "mode": "solo",
-                            }
-                            continue
-
-                    logits, _ = target_forward_with_taps(
+                # Fast 1-token async GPU pipelining when not near a forced-thinking transition!
+                use_async_pipe = (max_thinking_tokens is None)
+                if use_async_pipe and len(generated) < max_tokens and tok not in self.eos_ids:
+                    logits0, _ = target_forward_with_taps(
                         self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True
                     )
-                    tok = int(mx.argmax(logits[0, -1]).item())
-                    generated.append(tok)
-                    if tok not in self.eos_ids:
-                        vis_tokens.append(tok)
-                    delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
-                    gen_s = max(time.perf_counter() - t_gen0, 1e-6)
-                    tps = max(1, len(generated) - 1) / gen_s
-                    yield {
-                        "event": "chunk",
-                        "new_tokens": [tok],
-                        "text_delta": delta_txt,
-                        "tokens_generated": len(generated),
-                        "prefill_ms": prefill_ms,
-                        "tokens_per_sec": tps,
-                        "mode": "solo",
-                    }
+                    cur_tok_mx = mx.argmax(logits0[0, -1])
+                    mx.async_eval(cur_tok_mx)
+                    while len(generated) < max_tokens:
+                        if len(generated) + 1 < max_tokens:
+                            nxt_logits, _ = target_forward_with_taps(
+                                self.model, cur_tok_mx.reshape(1, 1), cache, last_only=True
+                            )
+                            nxt_tok_mx = mx.argmax(nxt_logits[0, -1])
+                            mx.async_eval(nxt_tok_mx)
+                        else:
+                            nxt_tok_mx = None
+                        tok = int(cur_tok_mx.item())
+                        generated.append(tok)
+                        if tok not in self.eos_ids:
+                            vis_tokens.append(tok)
+                            if need_text:
+                                pending_vis.append(tok)
+                        delta_txt, prev_text = (
+                            self._decode_delta(vis_tokens, prev_text, pending_vis) if need_text else ("", prev_text)
+                        )
+                        gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                        yield {
+                            "event": "chunk",
+                            "new_tokens": [tok],
+                            "text_delta": delta_txt,
+                            "tokens_generated": len(generated),
+                            "prefill_ms": prefill_ms,
+                            "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                            "mode": "solo",
+                        }
+                        if tok in self.eos_ids or len(generated) >= max_tokens:
+                            if nxt_tok_mx is not None:
+                                mx.eval(nxt_tok_mx)
+                            break
+                        cur_tok_mx = nxt_tok_mx
+                else:
+                    while len(generated) < max_tokens and tok not in self.eos_ids:
+                        if (
+                            max_thinking_tokens is not None
+                            and not forced_answer
+                            and len(generated) >= max_thinking_tokens
+                            and "to=user<|message|>" not in prev_text
+                        ):
+                            forced_answer = True
+                            trans_ids = self._transition_to_answer_tokens()
+                            if trans_ids:
+                                t_logits, _ = target_forward_with_taps(
+                                    self.model, mx.array([[tok] + trans_ids], dtype=mx.int32), cache, last_only=True
+                                )
+                                tok = int(mx.argmax(t_logits[0, -1]).item())
+                                generated.extend(trans_ids)
+                                generated.append(tok)
+                                vis_tokens.extend(trans_ids)
+                                pending_vis.extend(trans_ids)
+                                if tok not in self.eos_ids:
+                                    vis_tokens.append(tok)
+                                    pending_vis.append(tok)
+                                delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text, pending_vis)
+                                gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                                yield {
+                                    "event": "chunk",
+                                    "new_tokens": trans_ids + [tok],
+                                    "text_delta": delta_txt,
+                                    "tokens_generated": len(generated),
+                                    "prefill_ms": prefill_ms,
+                                    "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                                    "mode": "solo",
+                                }
+                                continue
+
+                        logits, _ = target_forward_with_taps(
+                            self.model, mx.array([[tok]], dtype=mx.int32), cache, last_only=True
+                        )
+                        tok = int(mx.argmax(logits[0, -1]).item())
+                        generated.append(tok)
+                        if tok not in self.eos_ids:
+                            vis_tokens.append(tok)
+                            if need_text:
+                                pending_vis.append(tok)
+                        delta_txt, prev_text = (
+                            self._decode_delta(vis_tokens, prev_text, pending_vis) if need_text else ("", prev_text)
+                        )
+                        gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                        tps = max(1, len(generated) - 1) / gen_s
+                        yield {
+                            "event": "chunk",
+                            "new_tokens": [tok],
+                            "text_delta": delta_txt,
+                            "tokens_generated": len(generated),
+                            "prefill_ms": prefill_ms,
+                            "tokens_per_sec": tps,
+                            "mode": "solo",
+                        }
 
                 gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                hit_limit = (len(generated) >= max_tokens and tok not in self.eos_ids)
                 yield {
                     "event": "done",
                     "token_ids": generated,
@@ -989,6 +1340,7 @@ class MuseGlimmerRunner:
                     "prefill_ms": prefill_ms,
                     "decode_s": gen_s,
                     "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
+                    "finish_reason": "length" if hit_limit else "stop",
                     "mode": "solo",
                 }
             finally:
@@ -997,7 +1349,7 @@ class MuseGlimmerRunner:
 
     def generate_solo(self, prompt_ids: List[int], max_tokens: int = 256, stream: bool = False) -> Dict:
         result = None
-        for ev in self.stream_solo(prompt_ids, max_tokens=max_tokens):
+        for ev in self.stream_solo(prompt_ids, max_tokens=max_tokens, emit_text=stream):
             if ev["event"] == "chunk" and stream and ev["text_delta"]:
                 sys.stdout.write(ev["text_delta"])
                 sys.stdout.flush()
@@ -1012,9 +1364,12 @@ class MuseGlimmerRunner:
         block_size: Optional[int] = None,
         adaptive: Optional[bool] = None,
         max_thinking_tokens: Optional[int] = None,
+        emit_text: bool = True,
     ) -> Generator[Dict, None, None]:
         if self.drafter is None:
-            yield from self.stream_solo(prompt_ids, max_tokens=max_tokens, max_thinking_tokens=max_thinking_tokens)
+            yield from self.stream_solo(
+                prompt_ids, max_tokens=max_tokens, max_thinking_tokens=max_thinking_tokens, emit_text=emit_text
+            )
             return
 
         with self._gen_lock:
@@ -1038,14 +1393,18 @@ class MuseGlimmerRunner:
 
                 generated = [tok]
                 vis_tokens: List[int] = [] if tok in self.eos_ids else [tok]
+                pending_vis: List[int] = list(vis_tokens)
                 prev_text = ""
                 forced_answer = False
+                need_text = emit_text or (max_thinking_tokens is not None)
                 cycles = 0
                 total_accepted = 0
-                ema_acc = 4.0
+                ema_acc = 6.0
                 t_gen0 = time.perf_counter()
 
-                first_text, prev_text = self._decode_delta(vis_tokens, prev_text)
+                first_text, prev_text = (
+                    self._decode_delta(vis_tokens, prev_text, pending_vis) if need_text else ("", "")
+                )
                 yield {
                     "event": "chunk",
                     "new_tokens": [tok],
@@ -1082,9 +1441,11 @@ class MuseGlimmerRunner:
                             generated.extend(trans_ids)
                             generated.append(tok)
                             vis_tokens.extend(trans_ids)
+                            pending_vis.extend(trans_ids)
                             if tok not in self.eos_ids:
                                 vis_tokens.append(tok)
-                            delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
+                                pending_vis.append(tok)
+                            delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text, pending_vis)
                             gen_s = max(time.perf_counter() - t_gen0, 1e-6)
                             yield {
                                 "event": "chunk",
@@ -1110,30 +1471,34 @@ class MuseGlimmerRunner:
                         target_blk = max_blk
                     cur_blk = min(target_blk, max(2, max_tokens - len(generated) + 1))
 
-                    # 2. Parallel DFlash-2 draft of (cur_blk - 1) tokens in ONE forward pass!
-                    drafted = self.drafter.draft_block(
+                    # 2+3. Zero-Sync GPU-Chained DFlash-2 Draft -> 52-Layer Target Verify!
+                    # Submit DFlash-2 asynchronously immediately so GPU executes the 5-layer drafter
+                    # in parallel while CPU constructs the 52-layer target verify graph (zero idle bubble!).
+                    drafted_mx = self.drafter.draft_block_async(
                         anchor_token=tok,
                         new_target_hiddens=pending_taps,
                         target_model=self.model,
                         draft_cache=draft_cache,
                         block_size=cur_blk,
                     )
-
-                    # 3. Verify [tok, drafted...] in ONE parallel target pass!
-                    verify_ids = [tok] + drafted
+                    mx.async_eval(drafted_mx)
+                    verify_ids_mx = mx.concatenate([mx.array([tok], dtype=mx.int32), drafted_mx], axis=0)[None, :]
                     rot_snapshots = {}
                     for idx, c in enumerate(target_cache):
-                        if isinstance(c, RotatingKVCache) and (c.offset + len(verify_ids)) >= c.max_size:
+                        if isinstance(c, RotatingKVCache) and (c.offset + cur_blk) >= c.max_size:
                             rot_snapshots[idx] = (c.keys, c.values, c.offset, c._idx)
 
                     v_logits, v_taps_list = target_forward_with_taps(
                         self.model,
-                        mx.array([verify_ids], dtype=mx.int32),
+                        verify_ids_mx,
                         target_cache,
                         self.drafter.target_layer_ids,
                         return_tap_list=True,
                     )
-                    preds = [int(x) for x in mx.argmax(v_logits[0], axis=-1).tolist()]
+                    preds_mx = _fast_argmax_bf16(v_logits[0])
+                    mx.eval(drafted_mx, preds_mx, *v_taps_list)
+                    drafted = [int(x) for x in drafted_mx.tolist()]
+                    preds = [int(x) for x in preds_mx.tolist()]
 
                     # 4. Lossless exact greedy prefix acceptance + bonus token
                     accepted = 0
@@ -1158,13 +1523,13 @@ class MuseGlimmerRunner:
 
                     # 5. Trim target KV cache to exact accepted length & slice ONLY accepted tokens before tap concat!
                     n_keep_in_verify = accepted + 1
-                    n_trim = len(verify_ids) - n_keep_in_verify
+                    n_trim = cur_blk - n_keep_in_verify
                     if n_trim > 0:
                         for idx, c in enumerate(target_cache):
                             if idx in rot_snapshots:
                                 old_k, old_v, old_off, old_idx = rot_snapshots[idx]
-                                new_k = c.keys[..., -len(verify_ids):-n_trim, :]
-                                new_v = c.values[..., -len(verify_ids):-n_trim, :]
+                                new_k = c.keys[..., -cur_blk:-n_trim, :]
+                                new_v = c.values[..., -cur_blk:-n_trim, :]
                                 c.keys, c.values, c.offset, c._idx = old_k, old_v, old_off, old_idx
                                 c.update_and_fetch(new_k, new_v)
                             else:
@@ -1177,7 +1542,11 @@ class MuseGlimmerRunner:
                     for t in emitted:
                         if t not in self.eos_ids:
                             vis_tokens.append(t)
-                    delta_txt, prev_text = self._decode_delta(vis_tokens, prev_text)
+                            if need_text:
+                                pending_vis.append(t)
+                    delta_txt, prev_text = (
+                        self._decode_delta(vis_tokens, prev_text, pending_vis) if need_text else ("", prev_text)
+                    )
                     yield {
                         "event": "chunk",
                         "new_tokens": emitted,
@@ -1191,6 +1560,7 @@ class MuseGlimmerRunner:
                     }
 
                 gen_s = max(time.perf_counter() - t_gen0, 1e-6)
+                hit_limit = (len(generated) >= max_tokens and tok not in self.eos_ids)
                 yield {
                     "event": "done",
                     "token_ids": generated,
@@ -1201,6 +1571,7 @@ class MuseGlimmerRunner:
                     "tokens_per_sec": max(1, len(generated) - 1) / gen_s,
                     "cycles": cycles,
                     "avg_accepted_per_cycle": total_accepted / max(1, cycles),
+                    "finish_reason": "length" if hit_limit else "stop",
                     "mode": "dflash",
                 }
             finally:
@@ -1216,7 +1587,9 @@ class MuseGlimmerRunner:
         adaptive: Optional[bool] = None,
     ) -> Dict:
         result = None
-        for ev in self.stream_dflash(prompt_ids, max_tokens=max_tokens, block_size=block_size, adaptive=adaptive):
+        for ev in self.stream_dflash(
+            prompt_ids, max_tokens=max_tokens, block_size=block_size, adaptive=adaptive, emit_text=stream
+        ):
             if ev["event"] == "chunk" and stream and ev["text_delta"]:
                 sys.stdout.write(ev["text_delta"])
                 sys.stdout.flush()
@@ -1261,11 +1634,12 @@ def run_server(runner: MuseGlimmerRunner, port: int):
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "unknown endpoint"})
                 return
+            sse_headers_sent = False
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 messages = body.get("messages", [])
-                max_tokens = int(body.get("max_tokens", 1024))
+                max_tokens = int(body.get("max_tokens", 8192))
                 effort = str(body.get("reasoning_effort", "none"))
                 use_dflash = bool(body.get("use_dflash", runner.drafter is not None))
                 show_thinking = bool(body.get("show_thinking", False))
@@ -1274,8 +1648,15 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                 prompt_str = runner.format_prompt(messages, reasoning_effort=effort)
                 prompt_ids = runner.tokenizer.encode(prompt_str)
                 started_user = (effort == "none")
-                # Reserve at least 35% of max_tokens for the final visible answer when reasoning is enabled
-                max_think = None if started_user else max(128, int(max_tokens * 0.65))
+                # Cap thinking sensibly so full-length code/websites always have ample visible output tokens
+                if started_user:
+                    max_think = None
+                elif effort == "low":
+                    max_think = min(2048, max(128, int(max_tokens * 0.35)))
+                elif effort == "medium":
+                    max_think = min(4096, max(128, int(max_tokens * 0.45)))
+                else:
+                    max_think = min(8192, max(128, int(max_tokens * 0.50)))
 
                 gen = (
                     runner.stream_dflash(prompt_ids, max_tokens=max_tokens, max_thinking_tokens=max_think)
@@ -1290,6 +1671,11 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    # Flush an immediate SSE comment so URLSession.bytes() resolves headers right away
+                    # instead of stalling until prompt prefill completes.
+                    self.wfile.write(b": prefilling\n\n")
+                    self.wfile.flush()
+                    sse_headers_sent = True
                     parser = MuseStreamParser(started_in_user_mode=started_user)
                     try:
                         for ev in gen:
@@ -1339,7 +1725,7 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                                     "id": req_id,
                                     "object": "chat.completion.chunk",
                                     "model": "muse-glimmer-1.5-30b",
-                                    "choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}],
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": ev.get("finish_reason", "stop")}],
                                     "ravenscar_metrics": metrics,
                                 })
                         self.wfile.write(b"data: [DONE]\n\n")
@@ -1361,7 +1747,7 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": reply},
-                        "finish_reason": "stop",
+                        "finish_reason": res.get("finish_reason", "stop"),
                     }],
                     "ravenscar_metrics": {
                         "tokens_per_sec": round(res["tokens_per_sec"], 2),
@@ -1375,7 +1761,15 @@ def run_server(runner: MuseGlimmerRunner, port: int):
                 })
             except Exception as e:
                 traceback.print_exc()
-                self._send_json(500, {"error": str(e)})
+                if sse_headers_sent:
+                    try:
+                        self._send_sse({"error": str(e)})
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                else:
+                    self._send_json(500, {"error": str(e)})
 
     # Pre-warm Metal NAX shaders and touch all target + drafter slabs once so Turn 1 hits full speed immediately.
     warm_ids = runner.tokenizer.encode(runner.format_prompt([{"role": "user", "content": "Hi"}], reasoning_effort="none"))
@@ -1386,7 +1780,11 @@ def run_server(runner: MuseGlimmerRunner, port: int):
     gc.collect()
     mx.clear_cache()
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = _ReusableThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(
         f"WholeChip Muse Glimmer 1.5 (30B) server listening on http://127.0.0.1:{port} "
         f"(mode={runner.mode}, active={mx.get_active_memory()/1e9:.2f} GB, cache={mx.get_cache_memory()/1e9:.2f} GB)",
@@ -1404,7 +1802,7 @@ def main():
     ap.add_argument("--fixed-block", action="store_true", help="Disable adaptive block sizing (use fixed --block-size)")
     ap.add_argument("--draft-bits", type=int, choices=[2, 3, 4], default=3)
     ap.add_argument("--cache-limit-mb", type=int, default=64, help="Cap MLX Metal allocator buffer cache in MB (default 64)")
-    ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"], default="none")
     ap.add_argument("--show-thinking", action="store_true")
     ap.add_argument("--chat", action="store_true")

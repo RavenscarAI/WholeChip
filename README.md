@@ -1,6 +1,6 @@
 # WholeChip by Ravenscar AI
 
-**License:** [AGPL-3.0](LICENSE) + [Commercial License](COMMERCIAL-LICENSE.md) · **DOI:** [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) · **Tests:** 32/32 Passing · **Platform:** macOS Apple Silicon · **X:** [@RavenscarAI](https://x.com/RavenscarAI) · **Web:** [ravenscar.ai/wholechip](https://ravenscar.ai/wholechip)
+**License:** [AGPL-3.0](LICENSE) + [Commercial License](COMMERCIAL-LICENSE.md) · **DOI:** [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) · **Tests:** 35/35 Passing · **Platform:** macOS Apple Silicon · **X:** [@RavenscarAI](https://x.com/RavenscarAI) · **Web:** [ravenscar.ai/wholechip](https://ravenscar.ai/wholechip)
 
 ### What is WholeChip?
 
@@ -33,8 +33,8 @@ Every benchmark script and raw log is committed in this repository. Community pr
    - **Candid accounting:** Compared against training the student alone (`73,766 tok/s`), adding the teacher reduces end-to-end throughput by `24.5%` (GPU computes the teacher's `V=32k` LM-head + KL loss, and teacher hidden states currently copy through CPU for RMSNorm/transpose). In data-parallel `--mode hybrid`, GPU-only FP8 (`32.9k tok/s`) outperforms hybrid (`~21.6k tok/s`) once warm.
 4. **Optional Python/MLX 30B Speculative Chat Runner (`scripts/muse_glimmer_chat.py`):**
    - Runs Meta's **Muse Glimmer 1.5 30B** (Apache 2.0) via NetProjects' **2-bit LayerFit™ TCQ text build** and **DFlash-2 4-bit drafter** on Python `mlx 0.33.0` + `mlx-lm 0.32.2`.
-   - **Why it exists:** Stock `mlx-lm 0.32.2` fails to compile `glimmer_trellis.py` during prefill on macOS 27.2.1 Apple M6 (`no matching member function for call to 'get_destination_cooperative_tensor'`). WholeChip patches this kernel at load time and adds a custom MLX DFlash-2 runner with Q3 drafter requantization (`8.89 GB` active MLX RAM) or Q4 (`9.21 GB`), adaptive block sizing (`B=8..16`), `64 MB` Metal buffer cache cap, pinned Hugging Face commit SHAs, real `sysctl vm.swapusage` telemetry, and thinking-budget reservation.
-   - **Measured range across prompts (Instant mode):** **`27.5–87.6 tok/s`** (Q3) and **`29.1–97.6 tok/s`** (Q4) vs `16.8–17.4 tok/s` solo (`1.63×–5.62×`, driven primarily by Meta's DFlash-2 drafter; stock `mlx-vlm>=0.8.6` was not installed for a direct runner-vs-runner comparison).
+   - **Why it exists:** Stock `mlx-lm 0.32.2` fails to compile `glimmer_trellis.py` during prefill on macOS 27.2.1 Apple M6 (`no matching member function for call to 'get_destination_cooperative_tensor'`), and falls back on non-NAX Macs (`M1–M4`) to `plain()`, which allocates a `265 MB` FP16 dense matrix per FFN slab. WholeChip patches both at load time via [`scripts/trellis_kernels.py`](scripts/trellis_kernels.py) (installing fused Metal 4.1 NAX V2/V3 and Pure Metal 3.0 `simdgroup_half8x8` Trellis kernels — **`8.24×–8.77×`** faster than `plain()` with zero temporary dense spike, `cos = 1.000000`) and adds a custom MLX DFlash-2 runner with `mx.set_wired_limit()` memory pinning, **`6.1×`** faster cold prefill (`3.74 s → 0.61 s`), Q3 (`8.89 GB` active) or Q4 (`9.21 GB`) drafter requantization, adaptive block sizing (`B=8..16`), `64 MB` Metal buffer cache cap, `16K–24K` output limits in `WholeChip.app`, pinned Hugging Face commit SHAs, real `sysctl vm.swapusage` telemetry, and thinking-budget reservation.
+   - **Measured range across prompts (Instant mode):** **`27.5–93.0 tok/s`** (Q3, up to `103.8 tok/s` peak on warm bench) and **`29.1–97.6 tok/s`** (Q4) vs `16.8–17.4 tok/s` solo (`1.63×–5.62×`, driven primarily by Meta's DFlash-2 drafter; stock `mlx-vlm>=0.8.6` was not installed for a direct runner-vs-runner comparison).
 
 ---
 
@@ -93,7 +93,7 @@ Full report with per-trial tables and every raw JSON/JSONL log: [`docs/results/v
 - **`Reference`:** Independent FP32 CPU/Accelerate reference ops and full transformer forward/backward gradient checks (including finite-difference tests).
 - **`Engine`:** Dynamic-weight ANE transformer blocks (`PersistentANELM`), spatial-batched single-`BLOBFILE` `FrozenANETeacher`, SIMD `vImage` conversions, decoupled AdamW/SGD with NaN/Inf guards.
 - **`HybridEngine`:** Native runtime-compiled Metal 4.1 (`0x40001`) FP8 `E4M3` NAX + Direct-Device FlashAttention-2 + BF16 gradients/AdamW moments trainer (`--mode gpu|ane|hybrid|qlora|distill`), checkpoint save/resume with optimizer moments, cosine LR decay, and automatic FP16 fallback when hardware FP8 acceleration (`>= 1.15×` over FP16 `matmul2d`) is absent.
-- **`ServingEngine`:** Synthetic-weight pure-Swift architecture and bandwidth simulator (`ne-serve --muse30b`, `ne-serve`) plus header-only sharded `.safetensors` inspector (`ne-serve --mlx-dir`). Real quantized weight loading into the Swift serving engine is not yet implemented.
+- **`ServingEngine`:** Fused single-encoder Pure-Swift Metal 3.0/4.1 + ANE synthetic-weight architecture & bandwidth simulator (`ne-serve`: `138.7 tok/s` GPU solo → **`337.2 tok/s`** ANE+GPU speculative, `100% MATCH`, [`docs/results/ne4-speculative-serve-apple-m6-26b131.md`](docs/results/ne4-speculative-serve-apple-m6-26b131.md); `ne-serve --muse30b`: `15.9 tok/s` / `~138 GB/s` solo, `0.90 ms` ANE stand-in) plus header-only sharded `.safetensors` inspector (`ne-serve --mlx-dir`). Real quantized weight loading into the Swift serving engine is not yet implemented.
 - **`WholeChip.app`:** Native SwiftUI + Swift Charts macOS interface for training, hardware probing (with live probe execution and report provenance), synthetic serving simulation, and local 30B chat via the bundled Python/MLX server script.
 
 ---
@@ -107,7 +107,7 @@ cd WholeChip
 # Build all Swift CLIs & macOS app (zero third-party Swift packages)
 swift build -c release --disable-sandbox
 
-# Run all 32 hardware unit tests (requires Apple Silicon Metal + ANE access)
+# Run all 35 hardware unit tests (requires Apple Silicon Metal + ANE access)
 swift test --disable-sandbox
 
 # 1. Hardware probes (ANE constraints + 4-bit LUT CPU check + whole-chip FP16/FP8 controls)
@@ -142,7 +142,7 @@ open "dist/WholeChip.app"
 
 ## Limitations & Scope
 
-- **Hardware coverage:** All benchmarks and tests were run on a single stock **16 GB Apple M6 Mac mini** (`Mac18,5`) running **macOS 27.2.1 (`26B131`)**. Behavior on M1–M5 Macs or other macOS releases has not yet been directly measured here (though `supportsHardwareFP8()` now times FP8 vs FP16 `matmul2d` so GPUs without hardware FP8 acceleration stay on FP16).
+- **Hardware coverage:** Core M6 benchmarks and tests were run on a stock **16 GB Apple M6 Mac mini** (`Mac18,5`, macOS `27.2.1` `26B131`), and `ne-probe` / `--whole-chip` has also been verified on a physical **Apple M1** (`macOS 27.3` `26C62`, confirming `supportsHardwareFP8()` stays on FP16 at `1.99 TF` vs `1.62 TF` emulated FP8 while whole-chip GPU+ANE+CPU reaches `10.84 TF` = `5.68×` M1 GPU; see [`docs/results/whole-chip-apple-m1-26c62.md`](docs/results/whole-chip-apple-m1-26c62.md) and [`docs/results/probe-apple-m1-26c62.md`](docs/results/probe-apple-m1-26c62.md)). Behavior on M2–M5 and Pro/Max/Ultra configurations welcomes community probe submissions.
 - **Private macOS APIs:** WholeChip resolves `AppleNeuralEngine.framework` and `Espresso.framework` dynamically at runtime with SIP enabled. These interfaces are undocumented, changed in macOS 27.2, can break in any future macOS update, and are not suitable for Mac App Store distribution. No Apple source code, headers, or binaries are distributed in this repository.
 - **Training features:** `ne-train` supports cosine LR decay, optimizer-moment checkpointing, and held-out validation loss, but does not yet implement gradient clipping, multi-node distributed training, or general Hugging Face pretrained-weight loading. Scaling the Metal 4.1 FP8 training and ANE distillation architecture to larger unified-memory Mac Studios (e.g. 512 GB) is future roadmap intent, not implemented or benchmarked in `v0.2.0`.
 - **Simulated components clearly labeled:** `ne-serve --muse30b` and `ne-serve` (0.6B) use synthetic weights and simulated acceptance rates to measure verifier and ANE kernel timing; they do not perform real text generation. `QLoRAEngine.swift` quantizes and dequantizes weights to FP32 to measure quantization noise and does not reduce resident memory footprint.

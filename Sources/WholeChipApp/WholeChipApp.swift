@@ -67,7 +67,7 @@ struct WholeChipApp: App {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(WholeChipTheme.ink)
                         }
-                        Text(state.chatServerRunning ? "30B Engine Active · :8089" : "Whole-Chip Ready · v0.2.0")
+                        Text(state.chatServerRunning ? "30B Engine Active · :8089" : "Whole-Chip Ready · v0.2.1")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(WholeChipTheme.muted)
                     }

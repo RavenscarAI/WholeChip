@@ -301,7 +301,7 @@ public final class MuseGlimmerModel: @unchecked Sendable {
             ])
         }
         let pos0 = startPos ?? kvLength
-        let d = config.dim, kvd = config.kvDim, h = config.hiddenDim, v = config.vocabSize
+        let d = config.dim, v = config.vocabSize
 
         let tokPtr = bufTokens.contents().bindMemory(to: UInt32.self, capacity: m)
         for i in 0..<m { tokPtr[i] = UInt32(tokens[i] % v) }
@@ -334,23 +334,24 @@ public final class MuseGlimmerModel: @unchecked Sendable {
             let attnScale = Float(1.0 / sqrt(Float(config.headDim)))
             let lastTapLayer = config.tapLayers.last ?? (config.numLayers - 1)
 
+            // Initial Pre-Attention RMSNorm (+ NAX sumX for Layer 0)
+            if config.numLayers > 0 {
+                ops.encodeRMSNorm(
+                    encoder: enc, x: bufX, gamma: layers[0].gammaAttn, out: bufXN,
+                    m: m, d: d, eps: config.rmsEps, precomputeSumX: true
+                )
+            } else {
+                ops.encodeRMSNorm(
+                    encoder: enc, x: bufX, gamma: finalGamma, out: bufXN,
+                    m: m, d: d, eps: config.rmsEps, precomputeSumX: true
+                )
+            }
+
             // 2. All 52 Decoder Layers ([Local, Local, Local, Global] x 13)
             for l in 0..<config.numLayers {
                 let lb = layers[l]
 
-                // Pre-Attention RMSNorm (256-thread row reduction)
-                do {
-                    var rp = (UInt32(m), UInt32(d), config.rmsEps)
-                    enc.setComputePipelineState(ops.pRMSNorm)
-                    enc.setBuffer(bufX, offset: 0, index: 0)
-                    enc.setBuffer(lb.gammaAttn, offset: 0, index: 1)
-                    enc.setBuffer(bufXN, offset: 0, index: 2)
-                    enc.setBytes(&rp, length: MemoryLayout.size(ofValue: rp), index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                }
-
-                // Q, (optional Gate), K, V fused quantized projections (compute sumX ONCE for shared bufXN!)
-                ops.encodePrecomputeSumX(encoder: enc, x: bufXN, m: m, k: d)
+                // Q, (optional Gate), K, V projections (sumX already computed by fused RMSNorm!)
                 ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wq, y: bufQ, m: m, sumXPrecomputed: true)
                 if let wg = lb.wGate {
                     ops.encodeLinear(encoder: enc, x: bufXN, w: wg, y: bufGate, m: m, sumXPrecomputed: true)
@@ -358,88 +359,45 @@ public final class MuseGlimmerModel: @unchecked Sendable {
                 ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wk, y: bufK, m: m, sumXPrecomputed: true)
                 ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wv, y: bufV, m: m, sumXPrecomputed: true)
 
-                // Muse Glimmer exact spec: RoPE (theta=500,000) on LOCAL layers ONLY!
-                if !lb.isGlobal {
-                    var rq = (UInt32(m), UInt32(config.qHeads), UInt32(config.headDim), UInt32(pos0), config.ropeTheta)
-                    enc.setBuffer(bufQ, offset: 0, index: 0)
-                    enc.setBytes(&rq, length: MemoryLayout.size(ofValue: rq), index: 1)
-                    dispatch1D(ops.pRoPELocal, count: m * config.qHeads * (config.headDim / 2))
+                // Fused Local-Only RoPE (theta=500,000) + Ring-Buffer KV-Cache Write (3 dispatches -> 1!)
+                ops.encodeFusedRoPEKVWrite(
+                    encoder: enc, q: bufQ, k: bufK, v: bufV,
+                    kCache: lb.kCache, vCache: lb.vCache,
+                    m: m, qHeads: config.qHeads, kvHeads: config.kvHeads, headDim: config.headDim,
+                    startPos: pos0, capacity: lb.kvCapacity, theta: config.ropeTheta, applyRoPE: !lb.isGlobal
+                )
 
-                    var rk = (UInt32(m), UInt32(config.kvHeads), UInt32(config.headDim), UInt32(pos0), config.ropeTheta)
-                    enc.setBuffer(bufK, offset: 0, index: 0)
-                    enc.setBytes(&rk, length: MemoryLayout.size(ofValue: rk), index: 1)
-                    dispatch1D(ops.pRoPELocal, count: m * config.kvHeads * (config.headDim / 2))
-                }
+                // SIMD-parallel / Split-K8 FlashDecoding 16:1 GQA + Sliding Window / Global + Gated Attention
+                ops.encodeGatedGQAAttention(
+                    encoder: enc, q: bufQ, gate: bufGate,
+                    kCache: lb.kCache, vCache: lb.vCache, out: bufAttnOut,
+                    m: m, qHeads: config.qHeads, kvHeads: config.kvHeads, headDim: config.headDim,
+                    startPos: pos0, capacity: lb.kvCapacity,
+                    windowSize: lb.isGlobal ? 0 : config.slidingWindow,
+                    hasGate: lb.wGate != nil, scale: attnScale
+                )
 
-                // Write K, V into ring-buffer KV cache
-                do {
-                    var kvw = (UInt32(m), UInt32(config.kvHeads), UInt32(config.headDim), UInt32(pos0), UInt32(lb.kvCapacity))
-                    enc.setBuffer(bufK, offset: 0, index: 0)
-                    enc.setBuffer(bufV, offset: 0, index: 1)
-                    enc.setBuffer(lb.kCache, offset: 0, index: 2)
-                    enc.setBuffer(lb.vCache, offset: 0, index: 3)
-                    enc.setBytes(&kvw, length: MemoryLayout.size(ofValue: kvw), index: 4)
-                    dispatch1D(ops.pKVCacheWrite, count: m * kvd)
-                }
-
-                // Single-pass online Flash-style 16:1 GQA + Sliding Window / Global + Gated Attention
-                do {
-                    let win: UInt32 = lb.isGlobal ? 0 : UInt32(config.slidingWindow)
-                    let hasGate: UInt32 = (lb.wGate != nil) ? 1 : 0
-                    var ap = (
-                        UInt32(m), UInt32(config.qHeads), UInt32(config.kvHeads), UInt32(config.headDim),
-                        UInt32(pos0), UInt32(lb.kvCapacity), win, hasGate, attnScale
-                    )
-                    enc.setBuffer(bufQ, offset: 0, index: 0)
-                    enc.setBuffer(bufGate, offset: 0, index: 1)
-                    enc.setBuffer(lb.kCache, offset: 0, index: 2)
-                    enc.setBuffer(lb.vCache, offset: 0, index: 3)
-                    enc.setBuffer(bufAttnOut, offset: 0, index: 4)
-                    enc.setBytes(&ap, length: MemoryLayout.size(ofValue: ap), index: 5)
-                    dispatch1D(ops.pGatedGQAAttn, count: m * config.qHeads)
-                }
-
-                // Output projection + residual add
+                // Output projection + Fused Residual Add + Pre-FFN RMSNorm + NAX sumX
                 ops.encodeLinear(encoder: enc, x: bufAttnOut, w: lb.wo, y: bufOProj, m: m)
-                do {
-                    var n = UInt32(m * d)
-                    enc.setBuffer(bufX, offset: 0, index: 0)
-                    enc.setBuffer(bufOProj, offset: 0, index: 1)
-                    enc.setBytes(&n, length: 4, index: 2)
-                    dispatch1D(ops.pAddInPlace, count: m * d)
-                }
+                ops.encodeFusedAddRMSNorm(
+                    encoder: enc, x: bufX, residual: bufOProj, gamma: lb.gammaFFN, out: bufXN,
+                    m: m, d: d, eps: config.rmsEps, precomputeSumX: true
+                )
 
-                // Pre-FFN RMSNorm
-                do {
-                    var rp = (UInt32(m), UInt32(d), config.rmsEps)
-                    enc.setComputePipelineState(ops.pRMSNorm)
-                    enc.setBuffer(bufX, offset: 0, index: 0)
-                    enc.setBuffer(lb.gammaFFN, offset: 0, index: 1)
-                    enc.setBuffer(bufXN, offset: 0, index: 2)
-                    enc.setBytes(&rp, length: MemoryLayout.size(ofValue: rp), index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                }
+                // Fused SwiGLU FFN: W1 + W3 + SwiGLU (+ NAX sumX for W2) -> W2
+                ops.encodeFusedGateUpSwiGLU(
+                    encoder: enc, x: bufXN, w1: lb.w1, w3: lb.w3,
+                    h1Scratch: bufH1, h3Scratch: bufH3, out: bufFFNGate,
+                    m: m, sumXPrecomputed: true, precomputeOutSumX: true
+                )
+                ops.encodeLinear(encoder: enc, x: bufFFNGate, w: lb.w2, y: bufOProj, m: m, sumXPrecomputed: true)
 
-                // SwiGLU FFN: W1, W3 -> SwiGLU -> W2 + residual (compute sumX ONCE for shared bufXN!)
-                ops.encodePrecomputeSumX(encoder: enc, x: bufXN, m: m, k: d)
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.w1, y: bufH1, m: m, sumXPrecomputed: true)
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.w3, y: bufH3, m: m, sumXPrecomputed: true)
-                do {
-                    var n = UInt32(m * h)
-                    enc.setBuffer(bufH1, offset: 0, index: 0)
-                    enc.setBuffer(bufH3, offset: 0, index: 1)
-                    enc.setBuffer(bufFFNGate, offset: 0, index: 2)
-                    enc.setBytes(&n, length: 4, index: 3)
-                    dispatch1D(ops.pSwiGLU, count: m * h)
-                }
-                ops.encodeLinear(encoder: enc, x: bufFFNGate, w: lb.w2, y: bufOProj, m: m)
-                do {
-                    var n = UInt32(m * d)
-                    enc.setBuffer(bufX, offset: 0, index: 0)
-                    enc.setBuffer(bufOProj, offset: 0, index: 1)
-                    enc.setBytes(&n, length: 4, index: 2)
-                    dispatch1D(ops.pAddInPlace, count: m * d)
-                }
+                // Fused FFN Residual Add + Next Layer Pre-Attn RMSNorm (or Final RMSNorm on last layer) + NAX sumX
+                let nextGamma = (l + 1 < config.numLayers) ? layers[l + 1].gammaAttn : finalGamma
+                ops.encodeFusedAddRMSNorm(
+                    encoder: enc, x: bufX, residual: bufOProj, gamma: nextGamma, out: bufXN,
+                    m: m, d: d, eps: config.rmsEps, precomputeSumX: true
+                )
 
                 // Zero-copy hidden-state tap directly into shared IOSurface MTLBuffer for ANE DFlash-2!
                 if l == lastTapLayer {
@@ -451,25 +409,9 @@ public final class MuseGlimmerModel: @unchecked Sendable {
                 }
             }
 
-            // 3. Final RMSNorm + LM Head + GPU Parallel Argmax (zero 6.4 MB logit transfer!)
-            do {
-                var rp = (UInt32(m), UInt32(d), config.rmsEps)
-                enc.setComputePipelineState(ops.pRMSNorm)
-                enc.setBuffer(bufX, offset: 0, index: 0)
-                enc.setBuffer(finalGamma, offset: 0, index: 1)
-                enc.setBuffer(bufXN, offset: 0, index: 2)
-                enc.setBytes(&rp, length: MemoryLayout.size(ofValue: rp), index: 3)
-                enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            }
-            ops.encodeLinear(encoder: enc, x: bufXN, w: lmHead, y: bufLogits, m: m)
-            do {
-                var dims = (UInt32(m), UInt32(v), UInt32(0))
-                enc.setComputePipelineState(ops.pArgmaxRows)
-                enc.setBuffer(bufLogits, offset: 0, index: 0)
-                enc.setBuffer(bufArgmaxOut, offset: 0, index: 1)
-                enc.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 2)
-                enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            }
+            // 3. LM Head (final RMSNorm & sumX already computed!) + 2-Stage GPU Parallel Argmax
+            ops.encodeLinear(encoder: enc, x: bufXN, w: lmHead, y: bufLogits, m: m, sumXPrecomputed: true)
+            ops.encodeArgmaxRows(encoder: enc, logits: bufLogits, outTokens: bufArgmaxOut, m: m, vocabSize: v)
 
             enc.endEncoding()
             cb.commit()

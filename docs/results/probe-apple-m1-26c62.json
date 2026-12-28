@@ -1,0 +1,168 @@
+{
+  "checks" : [
+    {
+      "id" : "classes_and_methods_present",
+      "status" : "passed",
+      "summary" : "All 4 private classes and 9 required selectors resolved",
+      "title" : "Door 1 classes and selectors present"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "compile_load_eval_unload",
+      "status" : "failed",
+      "summary" : "Lifecycle failed",
+      "title" : "Compile, load, evaluate, unload",
+      "tolerance" : "max_abs <= 0.02, cosine >= 0.9999"
+    },
+    {
+      "details" : {
+        "fp16_median_ms" : "0.1541",
+        "fp32_error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED"
+      },
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "buffer_types_fp32_fp16",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999829412445,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00048828125,
+        "meanAbsError" : 0.00016178266
+      },
+      "status" : "failed",
+      "summary" : "fp32=fail, fp16=ok",
+      "title" : "fp32 and fp16 buffers, in and out",
+      "tolerance" : "finite output, cosine >= 0.9999"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "op_add",
+      "status" : "failed",
+      "summary" : "Failed to run add",
+      "title" : "Arithmetic: add"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "op_multiply",
+      "status" : "failed",
+      "summary" : "Failed to run mul",
+      "title" : "Arithmetic: multiply"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "op_softmax",
+      "status" : "failed",
+      "summary" : "Failed to run softmax",
+      "title" : "Arithmetic: softmax"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "op_matmul",
+      "status" : "failed",
+      "summary" : "Failed to run matmul",
+      "title" : "Arithmetic: matmul"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "op_conv1x1",
+      "status" : "failed",
+      "summary" : "Failed to run conv1x1",
+      "title" : "Arithmetic: 1x1 conv"
+    },
+    {
+      "details" : {
+        "equal_size" : "fail(Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED)",
+        "unequal_size" : "fail(Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED)"
+      },
+      "id" : "multiple_inputs",
+      "status" : "failed",
+      "summary" : "equal=fail(Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED); unequal=fail(Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED)",
+      "title" : "Two inputs: equal size, then unequal size"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "three_outputs",
+      "status" : "failed",
+      "summary" : "Failed to run 3-output program",
+      "title" : "Three outputs ordering"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "dynamic_weights_in_input",
+      "status" : "failed",
+      "summary" : "Failed to run packed dynamic weights check",
+      "title" : "Weights packed in input, changed between evals"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "weight_file_rewrite_reload",
+      "status" : "failed",
+      "summary" : "Failed during rewrite\/reload probe",
+      "title" : "Weight file rewrite + unload\/reload"
+    },
+    {
+      "id" : "compile_loop_200",
+      "status" : "skipped",
+      "summary" : "Skipped via --skip-compile-loop",
+      "title" : "Compile loop (up to 200)"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "fused_attention_causal_mask",
+      "status" : "failed",
+      "summary" : "Fused SDPA with mask failed to compile or run",
+      "title" : "Fused SDPA with causal mask"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine.compiler (code=1): _ANECompiler : ANECCompile() FAILED",
+      "id" : "slice_offset_last_axis",
+      "status" : "failed",
+      "summary" : "Slice-offset matmul failed",
+      "title" : "Two slices at different last-axis offsets feeding matmuls"
+    },
+    {
+      "error" : "Compile failed: com.apple.appleneuralengine (code=10): verifyBundleAtPath: invalid model",
+      "id" : "two_weight_files",
+      "status" : "failed",
+      "summary" : "Rejected on this macOS",
+      "title" : "Program with two BLOBFILE weight files"
+    },
+    {
+      "details" : {
+        "max_ms" : "0.1969",
+        "median_ms" : "0.1516",
+        "min_ms" : "0.1333",
+        "p95_ms" : "0.1720"
+      },
+      "id" : "near_empty_eval_latency",
+      "status" : "passed",
+      "summary" : "Median 0.1516 ms (151.6 µs), p95 0.1720 ms over 100 evals",
+      "title" : "Fixed cost of one near-empty evaluation"
+    },
+    {
+      "details" : {
+        "compile_ms" : "51.95",
+        "median_eval_ms" : "0.1643"
+      },
+      "id" : "door2_e5rt_spike",
+      "metrics" : {
+        "cosineSimilarity" : 0.9999999827980107,
+        "hasNonFinite" : false,
+        "maxAbsError" : 0.00048828125,
+        "meanAbsError" : 0.00016329534
+      },
+      "status" : "passed",
+      "summary" : "e5rt ANE (0x4) ran: compile 52.0 ms, median eval 0.1643 ms (164.3 µs)",
+      "title" : "Door 2 spike: one op via e5rt",
+      "tolerance" : "max_abs <= 0.02, cosine >= 0.9999"
+    }
+  ],
+  "machine" : {
+    "chip" : "Apple M1",
+    "macOSBuild" : "26C62",
+    "macOSVersion" : "27.3",
+    "memoryBytes" : 8589934592,
+    "sipStatus" : "System Integrity Protection status: enabled.",
+    "swiftTarget" : "arm64-apple-macosx"
+  },
+  "timestampUTC" : "2026-12-27T07:31:57Z",
+  "weightUpdateSummary" : "- **Weights packed into input buffer (no recompile):** `failed` — Failed to run packed dynamic weights check\n- **Weight file rewrite + unload\/reload (no recompile):** `failed` — Failed during rewrite\/reload probe"
+}

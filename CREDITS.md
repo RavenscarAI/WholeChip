@@ -16,9 +16,9 @@ WholeChip's Swift, Metal, and Python orchestration code is written from scratch.
 
 ---
 
-## Optional Python 30B Speculative Runner (`scripts/muse_glimmer_chat.py`)
+## Optional Python 30B Speculative Runner (`scripts/muse_glimmer_chat.py`, `scripts/trellis_kernels.py`)
 
-The optional local 30B chat runner uses Python and interoperates with the following upstream frameworks, models, and conversions:
+The optional local 30B chat runner and fused Trellis kernels use Python and interoperate with the following upstream frameworks, models, and conversions:
 
 - **Apple MLX & `mlx-lm`** (https://github.com/ml-explore/mlx, https://github.com/ml-explore/mlx-lm, MIT) — Array runtime, Metal execution backend, model loading, and KV-cache infrastructure powering `scripts/muse_glimmer_chat.py` and the reproducible baseline `scripts/bench_mlx_stories110m.py`.
 - **Meta Superintelligence Labs — Muse Glimmer 1.5 30B & DFlash-2 Assistant** (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B, https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant, Apache 2.0 with Meta's Usage Policy) — Base 30B language model and companion parallel block-diffusion drafter weights.

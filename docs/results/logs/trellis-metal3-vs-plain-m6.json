@@ -1,0 +1,66 @@
+{
+  "slab": "L26 mlp.gate_proj (6656 x 19968, 33.23 MB 2-bit TCQ)",
+  "device": "applegpu_g18g",
+  "rows": [
+    {
+      "M": 2,
+      "stock_non_nax_path": "few",
+      "stock_ms": 0.678,
+      "stock_temp_mb": 0.0,
+      "metal3_fused_ms": 1.392,
+      "metal3_temp_mb": 0.1,
+      "speedup_vs_stock": 0.49,
+      "nax_ms": 0.766,
+      "cos_vs_plain": 1.0,
+      "max_abs_err": 0.007812
+    },
+    {
+      "M": 4,
+      "stock_non_nax_path": "few",
+      "stock_ms": 1.267,
+      "stock_temp_mb": 0.3,
+      "metal3_fused_ms": 1.588,
+      "metal3_temp_mb": 0.3,
+      "speedup_vs_stock": 0.8,
+      "nax_ms": 0.757,
+      "cos_vs_plain": 1.0,
+      "max_abs_err": 0.007812
+    },
+    {
+      "M": 8,
+      "stock_non_nax_path": "plain",
+      "stock_ms": 16.826,
+      "stock_temp_mb": 265.3,
+      "metal3_fused_ms": 2.042,
+      "metal3_temp_mb": 1.1,
+      "speedup_vs_stock": 8.24,
+      "nax_ms": 0.976,
+      "cos_vs_plain": 1.0,
+      "max_abs_err": 0.007812
+    },
+    {
+      "M": 16,
+      "stock_non_nax_path": "plain",
+      "stock_ms": 17.261,
+      "stock_temp_mb": 264.7,
+      "metal3_fused_ms": 1.969,
+      "metal3_temp_mb": 0.0,
+      "speedup_vs_stock": 8.77,
+      "nax_ms": 1.055,
+      "cos_vs_plain": 1.0,
+      "max_abs_err": 0.007812
+    },
+    {
+      "M": 32,
+      "stock_non_nax_path": "plain",
+      "stock_ms": 18.039,
+      "stock_temp_mb": 263.7,
+      "metal3_fused_ms": 2.942,
+      "metal3_temp_mb": 0.0,
+      "speedup_vs_stock": 6.13,
+      "nax_ms": 1.505,
+      "cos_vs_plain": 1.0,
+      "max_abs_err": 0.007812
+    }
+  ]
+}

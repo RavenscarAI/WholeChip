@@ -88,6 +88,13 @@ final class AppState: ObservableObject {
     private var chatStreamTask: Task<Void, Never>?
     private let chatServerURL = URL(string: "http://127.0.0.1:8089/v1/chat/completions")!
     private let chatHealthURL = URL(string: "http://127.0.0.1:8089/health")!
+    private let chatURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 300
+        cfg.timeoutIntervalForResource = 1800
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
 
     // Run configuration
     @Published var mode: TrainingMode = .gpu
@@ -249,8 +256,9 @@ final class AppState: ObservableObject {
     func runLiveProbe() {
         guard !probeRunning else { return }
         let fm = FileManager.default
-        let probeBin = Self.candidateRepoRoots()
-            .flatMap { [$0.appendingPathComponent(".build/release/ne-probe"), $0.appendingPathComponent(".build/debug/ne-probe")] }
+        let bundledProbe = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/ne-probe")
+        let probeBin = ([bundledProbe] + Self.candidateRepoRoots()
+            .flatMap { [$0.appendingPathComponent(".build/release/ne-probe"), $0.appendingPathComponent(".build/debug/ne-probe")] })
             .first { fm.isExecutableFile(atPath: $0.path) }
         guard let bin = probeBin else {
             self.probeReportSource = "Build ne-probe first (`swift build -c release`) to run a live hardware probe."
@@ -680,9 +688,9 @@ final class AppState: ObservableObject {
                 req.timeoutInterval = 300
                 let maxTokens: Int
                 switch effort {
-                case "high": maxTokens = 4096
-                case "medium": maxTokens = 3072
-                default: maxTokens = 2048
+                case "high": maxTokens = 24_576
+                case "medium": maxTokens = 20_480
+                default: maxTokens = 16_384
                 }
                 let body: [String: Any] = [
                     "model": "muse-glimmer-1.5-30b",
@@ -694,7 +702,7 @@ final class AppState: ObservableObject {
                 ]
                 req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-                let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+                let (bytes, resp) = try await self.chatURLSession.bytes(for: req)
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                     var errText = ""
                     for try await line in bytes.lines { errText += line }
@@ -722,6 +730,17 @@ final class AppState: ObservableObject {
                           let json = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any]
                     else { continue }
 
+                    if let errMsg = json["error"] as? String {
+                        await MainActor.run {
+                            if let idx = self.chatMessages.firstIndex(where: { $0.id == assistantID }) {
+                                self.chatMessages[idx].content = "Server error: \(errMsg)"
+                                self.chatMessages[idx].isStreaming = false
+                                self.chatMessages[idx].statsLine = nil
+                            }
+                        }
+                        break
+                    }
+
                     let choices = (json["choices"] as? [[String: Any]]) ?? []
                     let delta = (choices.first?["delta"] as? [String: Any]) ?? [:]
                     let contentDelta = (delta["content"] as? String) ?? ""
@@ -746,6 +765,7 @@ final class AppState: ObservableObject {
                         let prefix = (phase == "thinking") ? "Thinking · " : ""
                         stats = String(format: "%@%.1f tok/s · %d tokens · mode=%@ · prefill %.0f ms", prefix, tps, genToks, modeUsed, prefillMs)
                         if let a = avgAcc { stats += String(format: " · avg %.2f tok/verify", a) }
+                        if finishReason == "length" { stats += " · hit max length" }
                     }
 
                     await MainActor.run {
@@ -789,11 +809,21 @@ final class AppState: ObservableObject {
                     self.chatStreamTask = nil
                 }
             } catch {
+                let urlErr = error as? URLError
+                let friendly: String
+                switch urlErr?.code {
+                case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
+                    friendly = "Could not reach local Muse 30B server (127.0.0.1:8089). Click \"Start Muse 30B\" first or run ./scripts/muse-server.sh.\n(\(error.localizedDescription))"
+                case .timedOut:
+                    friendly = "Muse 30B server timed out before replying. Try sending again or restarting the server.\n(\(error.localizedDescription))"
+                default:
+                    friendly = "Chat request failed: \(error.localizedDescription)"
+                }
                 await MainActor.run {
                     if let idx = self.chatMessages.firstIndex(where: { $0.id == assistantID }) {
                         self.chatMessages[idx].isStreaming = false
                         if self.chatMessages[idx].content.isEmpty {
-                            self.chatMessages[idx].content = "Could not reach local Muse 30B server (127.0.0.1:8089). Click \"Start Muse 30B\" first or run ./scripts/muse-server.sh.\n(\(error.localizedDescription))"
+                            self.chatMessages[idx].content = friendly
                             self.chatMessages[idx].statsLine = nil
                         }
                     }

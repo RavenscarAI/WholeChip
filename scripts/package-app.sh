@@ -5,6 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 swift build -c release --disable-sandbox --product WholeChip
+swift build -c release --disable-sandbox --product ne-probe
+swift build -c release --disable-sandbox --product ne-serve
 BIN_DIR="$(swift build -c release --disable-sandbox --show-bin-path)"
 BIN="$BIN_DIR/WholeChip"
 
@@ -20,11 +22,21 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$BIN" "$APP_DIR/Contents/MacOS/WholeChip"
 chmod +x "$APP_DIR/Contents/MacOS/WholeChip"
+for helper in ne-probe ne-serve; do
+  if [[ -x "$BIN_DIR/$helper" ]]; then
+    cp "$BIN_DIR/$helper" "$APP_DIR/Contents/MacOS/$helper"
+    chmod +x "$APP_DIR/Contents/MacOS/$helper"
+  fi
+done
 
 # Bundle helper scripts inside the app so moving WholeChip.app (e.g. to /Applications) still works.
 mkdir -p "$APP_DIR/Contents/Resources/scripts"
-cp "$ROOT/scripts/muse_glimmer_chat.py" "$ROOT/scripts/muse-server.sh" "$ROOT/scripts/muse-chat.sh" "$ROOT/scripts/requirements.txt" "$APP_DIR/Contents/Resources/scripts/"
-chmod +x "$APP_DIR/Contents/Resources/scripts/muse-server.sh" "$APP_DIR/Contents/Resources/scripts/muse-chat.sh"
+cp "$ROOT/scripts/muse_glimmer_chat.py" "$ROOT/scripts/trellis_kernels.py" \
+   "$ROOT/scripts/muse-server.sh" "$ROOT/scripts/muse-chat.sh" \
+   "$ROOT/scripts/bench_trellis_metal3.py" "$ROOT/scripts/requirements.txt" \
+   "$APP_DIR/Contents/Resources/scripts/"
+chmod +x "$APP_DIR/Contents/Resources/scripts/muse-server.sh" \
+         "$APP_DIR/Contents/Resources/scripts/muse-chat.sh"
 
 # Generate bespoke WholeChip obsidian-and-gold macOS AppIcon.icns directly (no iconutil quirks)
 swift - "$APP_DIR/Contents/Resources/AppIcon.icns" <<'SWIFT'
@@ -111,9 +123,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>ai.ravenscar.wholechip</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.2.1</string>
   <key>CFBundleExecutable</key>
   <string>WholeChip</string>
   <key>CFBundleIconFile</key>
@@ -124,6 +136,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 PLIST

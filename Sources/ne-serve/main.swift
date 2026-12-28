@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI).
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RavenscarAI-Commercial
 
+import Darwin
 import Engine
 import Foundation
 import HybridEngine
@@ -63,6 +64,7 @@ func runSys(_ path: String, _ args: [String]) -> String {
     return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 }
 
+setbuf(stdout, nil)
 var outputDir = "docs/results"
 var tokensToGen = 64
 var trials = 3
@@ -70,7 +72,7 @@ var runMuse30B = false
 var museFFNBits = 2
 var museAttnBits = 2
 var museVocab = 202_048
-var museDraftK = 7
+var museDraftK = 15
 var mlxDirPath: String? = nil
 let argv = Array(CommandLine.arguments.dropFirst())
 var i = 0
@@ -129,8 +131,9 @@ if runMuse30B {
     let prompt = [1, 42, 1337, 2048, 8192, 16384]
     let nGen = max(16, tokensToGen)
 
-    // Warmup 1 step so Metal pipelines are hot
+    // Warmup 1 step so Metal & ANE pipelines are hot
     _ = try engine.generateTargetSolo(prompt: prompt, maxNewTokens: 2)
+    _ = try drafter.draftBlock(targetTapSurface: model.tapSurface, lastAcceptedToken: prompt.last!)
 
     // 1. Synthetic 52-layer 30B-shape Solo M=1 decode
     print("\nRunning synthetic 52-layer 30B-shape Target-Only M=1 Decode (\(nGen) tokens)...")
@@ -250,8 +253,9 @@ for k in [3, 5, 8] {
     )
     rows.append(row)
     print(String(
-        format: "  K=%d: Speculative %.1f tok/s (%.2fx vs GPU solo) | accept=%.1f%% | avg=%.2f tok/verify | parity=%@",
-        k, medSpec, row.speedup, row.acceptanceRate * 100.0, row.avgTokensPerVerify, parityOK ? "100% MATCH" : "MISMATCH"
+        format: "  K=%d: Speculative %.1f tok/s (%.2fx vs GPU solo) | accept=%.1f%% | avg=%.2f tok/verify | draft=%.1f ms | verify=%.1f ms | pfHits=%d | parity=%@",
+        k, medSpec, row.speedup, row.acceptanceRate * 100.0, row.avgTokensPerVerify,
+        st.draftMs, st.verifyMs, st.prefetchHits, parityOK ? "100% MATCH" : "MISMATCH"
     ))
 }
 

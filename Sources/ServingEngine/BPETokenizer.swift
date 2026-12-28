@@ -14,11 +14,28 @@ public final class BPETokenizer: Sendable {
     private let byteToChar: [UInt8: Character]
     private let charToByte: [Character: UInt8]
 
+    // Fast integer-ID BPE encode & flat-byte decode tables (zero String allocations on hot path)
+    private struct MergeEntry: Sendable {
+        let rank: Int32
+        let mergedSym: UInt32
+    }
+    private let byteToSymId: [UInt32]              // 256-entry direct lookup
+    private let symToVocabId: [Int32]              // -1 if not in vocab
+    private let symFallbackVocabIds: [UInt32: [Int]]
+    private let mergeTable: [UInt64: MergeEntry]   // (leftSym << 32) | rightSym -> (rank, mergedSym)
+    private let decodeBytesFlat: [UInt8]
+    private let decodeRange: [(offset: Int32, length: Int32)] // indexed by id when 0 <= id < decodeRange.count
+    private let decodeExtra: [Int: [UInt8]]
+
     public init(vocab: [String: Int], merges: [String], bosTokenId: Int = 1, eosTokenId: Int = 2) {
         self.vocab = vocab
         var inv: [Int: String] = [:]
         inv.reserveCapacity(vocab.count)
-        for (k, v) in vocab { inv[v] = k }
+        var maxId = -1
+        for (k, v) in vocab {
+            inv[v] = k
+            if v > maxId { maxId = v }
+        }
         self.idToToken = inv
         var ranks: [String: Int] = [:]
         ranks.reserveCapacity(merges.count)
@@ -30,6 +47,92 @@ public final class BPETokenizer: Sendable {
         let (b2c, c2b) = Self.buildGPT2ByteMaps()
         self.byteToChar = b2c
         self.charToByte = c2b
+
+        // Assign dense UInt32 IDs to every byte char, vocab symbol, and merge symbol
+        var strToSym: [String: UInt32] = [:]
+        strToSym.reserveCapacity(vocab.count + 512)
+        var symStrs: [String] = []
+        symStrs.reserveCapacity(vocab.count + 512)
+
+        @inline(__always)
+        func intern(_ s: String) -> UInt32 {
+            if let existing = strToSym[s] { return existing }
+            let id = UInt32(symStrs.count)
+            strToSym[s] = id
+            symStrs.append(s)
+            return id
+        }
+
+        var b2s = [UInt32](repeating: 0, count: 256)
+        for b in 0..<256 {
+            let s = String(b2c[UInt8(b)] ?? " ")
+            b2s[b] = intern(s)
+        }
+        self.byteToSymId = b2s
+
+        for k in vocab.keys {
+            _ = intern(k)
+        }
+
+        var mTable: [UInt64: MergeEntry] = [:]
+        mTable.reserveCapacity(merges.count)
+        for (i, m) in merges.enumerated() {
+            guard let sp = m.firstIndex(of: " ") else { continue }
+            let leftStr = String(m[..<sp])
+            let rightStr = String(m[m.index(after: sp)...])
+            let lId = intern(leftStr)
+            let rId = intern(rightStr)
+            let mergedId = intern(leftStr + rightStr)
+            let key = (UInt64(lId) << 32) | UInt64(rId)
+            mTable[key] = MergeEntry(rank: Int32(i), mergedSym: mergedId)
+        }
+        self.mergeTable = mTable
+
+        var s2v = [Int32](repeating: -1, count: symStrs.count)
+        var fallbacks: [UInt32: [Int]] = [:]
+        for (idx, s) in symStrs.enumerated() {
+            if let vid = vocab[s] {
+                s2v[idx] = Int32(vid)
+            } else {
+                var fb: [Int] = []
+                for b in s.utf8 {
+                    let cStr = String(b2c[b] ?? " ")
+                    if let vid = vocab[cStr] { fb.append(vid) }
+                }
+                if !fb.isEmpty { fallbacks[UInt32(idx)] = fb }
+            }
+        }
+        self.symToVocabId = s2v
+        self.symFallbackVocabIds = fallbacks
+
+        // Precompute flat UTF-8 byte table for O(1) zero-allocation decode()
+        let denseLimit = (maxId >= 0 && maxId <= 2_000_000) ? (maxId + 1) : 0
+        var flatBytes: [UInt8] = []
+        flatBytes.reserveCapacity(vocab.count * 6)
+        var ranges = [(offset: Int32, length: Int32)](repeating: (0, -1), count: denseLimit)
+        var extra: [Int: [UInt8]] = [:]
+        var tmpBytes: [UInt8] = []
+        tmpBytes.reserveCapacity(64)
+        for (id, tok) in inv {
+            tmpBytes.removeAll(keepingCapacity: true)
+            for ch in tok {
+                if let b = c2b[ch] {
+                    tmpBytes.append(b)
+                } else {
+                    tmpBytes.append(contentsOf: String(ch).utf8)
+                }
+            }
+            if id >= 0 && id < denseLimit {
+                let off = Int32(flatBytes.count)
+                flatBytes.append(contentsOf: tmpBytes)
+                ranges[id] = (off, Int32(tmpBytes.count))
+            } else {
+                extra[id] = tmpBytes
+            }
+        }
+        self.decodeBytesFlat = flatBytes
+        self.decodeRange = ranges
+        self.decodeExtra = extra
     }
 
     /// Loads a Hugging Face `tokenizer.json` directly with zero Python or external dependencies.
@@ -68,37 +171,86 @@ public final class BPETokenizer: Sendable {
     }
 
     public func encode(_ text: String, addBOS: Bool = false) -> [Int] {
-        var ids: [Int] = addBOS ? [bosTokenId] : []
-        let chunks = splitWords(text)
-        for chunk in chunks {
-            let bytes = Array(chunk.utf8)
-            var symbols = bytes.map { String(byteToChar[$0] ?? " ") }
-            if symbols.count > 1 && !mergeRanks.isEmpty {
-                while symbols.count > 1 {
-                    var bestRank = Int.max
+        var ids: [Int] = []
+        ids.reserveCapacity((text.utf8.count / 3) + (addBOS ? 2 : 1))
+        if addBOS { ids.append(bosTokenId) }
+
+        let utf8Bytes = Array(text.utf8)
+        let totalLen = utf8Bytes.count
+        if totalLen == 0 { return ids }
+
+        let hasMerges = !mergeTable.isEmpty
+        var syms: [UInt32] = []
+        syms.reserveCapacity(64)
+
+        @inline(__always)
+        func processChunk(_ start: Int, _ end: Int) {
+            let len = end - start
+            syms.removeAll(keepingCapacity: true)
+            for idx in start..<end {
+                syms.append(byteToSymId[Int(utf8Bytes[idx])])
+            }
+            if len > 1 && hasMerges {
+                var count = len
+                while count > 1 {
+                    var bestRank: Int32 = Int32.max
                     var bestIdx = -1
-                    for i in 0..<(symbols.count - 1) {
-                        let pair = "\(symbols[i]) \(symbols[i + 1])"
-                        if let r = mergeRanks[pair], r < bestRank {
-                            bestRank = r
+                    var bestMerged: UInt32 = 0
+                    var i = 0
+                    let limit = count - 1
+                    while i < limit {
+                        let key = (UInt64(syms[i]) << 32) | UInt64(syms[i + 1])
+                        if let entry = mergeTable[key], entry.rank < bestRank {
+                            bestRank = entry.rank
                             bestIdx = i
+                            bestMerged = entry.mergedSym
                         }
+                        i += 1
                     }
                     if bestIdx < 0 { break }
-                    symbols[bestIdx] = symbols[bestIdx] + symbols[bestIdx + 1]
-                    symbols.remove(at: bestIdx + 1)
+                    syms[bestIdx] = bestMerged
+                    // Shift tail left by 1 without reallocating
+                    var j = bestIdx + 1
+                    let newCount = count - 1
+                    while j < newCount {
+                        syms[j] = syms[j + 1]
+                        j += 1
+                    }
+                    count = newCount
                 }
-            }
-            for sym in symbols {
-                if let id = vocab[sym] {
-                    ids.append(id)
-                } else {
-                    for b in sym.utf8 {
-                        let cStr = String(byteToChar[b] ?? " ")
-                        if let id = vocab[cStr] { ids.append(id) }
+                for i in 0..<count {
+                    let sym = syms[i]
+                    let vid = symToVocabId[Int(sym)]
+                    if vid >= 0 {
+                        ids.append(Int(vid))
+                    } else if let fb = symFallbackVocabIds[sym] {
+                        ids.append(contentsOf: fb)
+                    }
+                }
+            } else {
+                for sym in syms {
+                    let vid = symToVocabId[Int(sym)]
+                    if vid >= 0 {
+                        ids.append(Int(vid))
+                    } else if let fb = symFallbackVocabIds[sym] {
+                        ids.append(contentsOf: fb)
                     }
                 }
             }
+        }
+
+        var chunkStart = 0
+        for i in 0..<totalLen {
+            let b = utf8Bytes[i]
+            if b == 0x20 || b == 0x09 || (b == 0x0A && (i == 0 || utf8Bytes[i - 1] != 0x0D)) {
+                if i > chunkStart {
+                    processChunk(chunkStart, i)
+                }
+                chunkStart = i
+            }
+        }
+        if totalLen > chunkStart {
+            processChunk(chunkStart, totalLen)
         }
         return ids
     }
@@ -106,32 +258,22 @@ public final class BPETokenizer: Sendable {
     public func decode(_ ids: [Int]) -> String {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(ids.count * 4)
-        for id in ids {
-            guard let tok = idToToken[id] else { continue }
-            for ch in tok {
-                if let b = charToByte[ch] {
-                    bytes.append(b)
-                } else {
-                    bytes.append(contentsOf: String(ch).utf8)
+        let denseCount = decodeRange.count
+        decodeBytesFlat.withUnsafeBufferPointer { flat in
+            guard let base = flat.baseAddress else { return }
+            for id in ids {
+                if id >= 0 && id < denseCount {
+                    let r = decodeRange[id]
+                    if r.length > 0 {
+                        let start = Int(r.offset)
+                        bytes.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: start), count: Int(r.length)))
+                    }
+                } else if let extraBytes = decodeExtra[id] {
+                    bytes.append(contentsOf: extraBytes)
                 }
             }
         }
         return String(decoding: bytes, as: UTF8.self)
-    }
-
-    private func splitWords(_ text: String) -> [String] {
-        var out: [String] = []
-        var cur = ""
-        for ch in text {
-            if ch == " " || ch == "\n" || ch == "\t" {
-                if !cur.isEmpty { out.append(cur); cur = "" }
-                cur.append(ch)
-            } else {
-                cur.append(ch)
-            }
-        }
-        if !cur.isEmpty { out.append(cur) }
-        return out
     }
 
     private static func buildGPT2ByteMaps() -> ([UInt8: Character], [Character: UInt8]) {
