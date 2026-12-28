@@ -3031,27 +3031,38 @@ public final class QuantizedMetalOps: @unchecked Sendable {
 
     struct FusedQKVDims { uint M; uint K; uint qN; uint gN; uint kvN; };
 
-    #define NAX_ACCUM_LANE(J, SB_U, SX0, SX1) { \\
-        half2 _sb2 = as_type<half2>(simd_shuffle((SB_U), nLoc[(J)])); \\
-        float _sc = float(_sb2.x), _bi = float(_sb2.y); \\
-        acc[(J)]     = fma(tmp[(J)],     _sc, fma(_bi, (SX0), acc[(J)])); \\
-        acc[(J) + 4] = fma(tmp[(J) + 4], _sc, fma(_bi, (SX1), acc[(J) + 4])); \\
-    }
-
+    // Software-pipelined NAX+ALU group step: issues op.run() first, then hides ALL 10 simd_shuffles
+    // + 16 bias FMAs on acc BEFORE first read of tmp (zero extra registers, dual-issue NAX || ALU on M6!)
     #define NAX_GROUP_FAST2X8_W(WT, K_OFF, SB_U, SX_U) { \\
         auto _mA = A.slice((K_OFF), 0); \\
         auto _mW = (WT).slice((K_OFF), nBase); \\
         op.run(_mA, _mW, tmp); \\
         float _sx0 = simd_shuffle((SX_U), mLoc[0]); \\
         float _sx1 = simd_shuffle((SX_U), mLoc[4]); \\
-        NAX_ACCUM_LANE(0, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(1, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(2, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(3, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(8, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(9, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(10, (SB_U), _sx0, _sx1); \\
-        NAX_ACCUM_LANE(11, (SB_U), _sx0, _sx1); \\
+        half2 _p0  = as_type<half2>(simd_shuffle((SB_U), nLoc[0])); \\
+        half2 _p1  = as_type<half2>(simd_shuffle((SB_U), nLoc[1])); \\
+        half2 _p2  = as_type<half2>(simd_shuffle((SB_U), nLoc[2])); \\
+        half2 _p3  = as_type<half2>(simd_shuffle((SB_U), nLoc[3])); \\
+        half2 _p8  = as_type<half2>(simd_shuffle((SB_U), nLoc[8])); \\
+        half2 _p9  = as_type<half2>(simd_shuffle((SB_U), nLoc[9])); \\
+        half2 _p10 = as_type<half2>(simd_shuffle((SB_U), nLoc[10])); \\
+        half2 _p11 = as_type<half2>(simd_shuffle((SB_U), nLoc[11])); \\
+        acc[0]  = fma(float(_p0.y),  _sx0, acc[0]);  acc[4]  = fma(float(_p0.y),  _sx1, acc[4]); \\
+        acc[1]  = fma(float(_p1.y),  _sx0, acc[1]);  acc[5]  = fma(float(_p1.y),  _sx1, acc[5]); \\
+        acc[2]  = fma(float(_p2.y),  _sx0, acc[2]);  acc[6]  = fma(float(_p2.y),  _sx1, acc[6]); \\
+        acc[3]  = fma(float(_p3.y),  _sx0, acc[3]);  acc[7]  = fma(float(_p3.y),  _sx1, acc[7]); \\
+        acc[8]  = fma(float(_p8.y),  _sx0, acc[8]);  acc[12] = fma(float(_p8.y),  _sx1, acc[12]); \\
+        acc[9]  = fma(float(_p9.y),  _sx0, acc[9]);  acc[13] = fma(float(_p9.y),  _sx1, acc[13]); \\
+        acc[10] = fma(float(_p10.y), _sx0, acc[10]); acc[14] = fma(float(_p10.y), _sx1, acc[14]); \\
+        acc[11] = fma(float(_p11.y), _sx0, acc[11]); acc[15] = fma(float(_p11.y), _sx1, acc[15]); \\
+        acc[0]  = fma(tmp[0],  float(_p0.x),  acc[0]);  acc[4]  = fma(tmp[4],  float(_p0.x),  acc[4]); \\
+        acc[1]  = fma(tmp[1],  float(_p1.x),  acc[1]);  acc[5]  = fma(tmp[5],  float(_p1.x),  acc[5]); \\
+        acc[2]  = fma(tmp[2],  float(_p2.x),  acc[2]);  acc[6]  = fma(tmp[6],  float(_p2.x),  acc[6]); \\
+        acc[3]  = fma(tmp[3],  float(_p3.x),  acc[3]);  acc[7]  = fma(tmp[7],  float(_p3.x),  acc[7]); \\
+        acc[8]  = fma(tmp[8],  float(_p8.x),  acc[8]);  acc[12] = fma(tmp[12], float(_p8.x),  acc[12]); \\
+        acc[9]  = fma(tmp[9],  float(_p9.x),  acc[9]);  acc[13] = fma(tmp[13], float(_p9.x),  acc[13]); \\
+        acc[10] = fma(tmp[10], float(_p10.x), acc[10]); acc[14] = fma(tmp[14], float(_p10.x), acc[14]); \\
+        acc[11] = fma(tmp[11], float(_p11.x), acc[11]); acc[15] = fma(tmp[15], float(_p11.x), acc[15]); \\
     }
     #define NAX_GROUP_FAST2X8(K_OFF, SB_U, SX_U) NAX_GROUP_FAST2X8_W(W, K_OFF, SB_U, SX_U)
 
