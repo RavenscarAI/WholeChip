@@ -218,6 +218,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     public let pNAXQ2SplitK8: MTLComputePipelineState?
     public let pNAXQ4SplitK8: MTLComputePipelineState?
     public var hasMetal41NAX: Bool { pNAXQ2SplitK8 != nil && pNAXQ4SplitK8 != nil }
+    public let naxCompileDiagnostic: String?
     public let pQuantEmbedGather: MTLComputePipelineState
     public let pRMSNorm: MTLComputePipelineState
     public let pRoPELocal: MTLComputePipelineState
@@ -231,10 +232,24 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     // Additional optimized internal pipelines invoked via high-level `encode*` helpers
     private let pQmv2GateUpSwiGLU: MTLComputePipelineState
     private let pQmv4GateUpSwiGLU: MTLComputePipelineState
+    private let pQmv2Argmax: MTLComputePipelineState
+    private let pQmv4Argmax: MTLComputePipelineState
+    private let pQmv2FusedQGateKV: MTLComputePipelineState
+    private let pQmv4FusedQGateKV: MTLComputePipelineState
     private let pQmm2M4: MTLComputePipelineState
     private let pQmm4M4: MTLComputePipelineState
     private let pNAXQ2SplitK4: MTLComputePipelineState?
     private let pNAXQ4SplitK4: MTLComputePipelineState?
+    private let pNAXQ2NPar2: MTLComputePipelineState?
+    private let pNAXQ4NPar2: MTLComputePipelineState?
+    private let pNAXQ2NPar4: MTLComputePipelineState?
+    private let pNAXQ4NPar4: MTLComputePipelineState?
+    private let pNAXQ2GateUpSwiGLUSumX: MTLComputePipelineState?
+    private let pNAXQ4GateUpSwiGLUSumX: MTLComputePipelineState?
+    private let pNAXQ2FusedQGateKV: MTLComputePipelineState?
+    private let pNAXQ4FusedQGateKV: MTLComputePipelineState?
+    private let pNAXQ2NPar4Argmax: MTLComputePipelineState?
+    private let pNAXQ4NPar4Argmax: MTLComputePipelineState?
     private let pRMSNormSumX: MTLComputePipelineState
     private let pAddRMSNorm: MTLComputePipelineState
     private let pAddRMSNormSumX: MTLComputePipelineState
@@ -247,8 +262,15 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     private let pArgmaxStage1: MTLComputePipelineState
     private let pArgmaxStage2: MTLComputePipelineState
 
-    private let bufNAXSumX: MTLBuffer?
-    // Tiny scratch for 2-stage parallel argmax (up to 16 rows x 64 partials x 8 bytes = 8 KB)
+    // Ping-pong NAX group-sum buffers (64 KB each) so fused W1+W3+SwiGLU+sumX can read X's sumX
+    // while writing W2's sumXOut with zero read/write race!
+    private let bufNAXSumX0: MTLBuffer?
+    private let bufNAXSumX1: MTLBuffer?
+    private var activeSumXIdx: Int = 0
+    @inline(__always) private var activeSumXBuf: MTLBuffer? { activeSumXIdx == 0 ? bufNAXSumX0 : bufNAXSumX1 }
+    @inline(__always) private var altSumXBuf: MTLBuffer? { activeSumXIdx == 0 ? bufNAXSumX1 : bufNAXSumX0 }
+    // Scratch for 2-stage parallel & fused LMHead+Block-Argmax (up to 32,768 total partials x 8 bytes = 256 KB)
+    private let maxArgmaxScratchElems = 32_768
     private let bufArgmaxPartVal: MTLBuffer
     private let bufArgmaxPartIdx: MTLBuffer
 
@@ -268,6 +290,10 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         pQmv4 = try pipe("qmv_q4_g64")
         pQmv2GateUpSwiGLU = try pipe("qmv_q2_g64_gate_up_swiglu")
         pQmv4GateUpSwiGLU = try pipe("qmv_q4_g64_gate_up_swiglu")
+        pQmv2Argmax = try pipe("qmv_q2_g64_argmax")
+        pQmv4Argmax = try pipe("qmv_q4_g64_argmax")
+        pQmv2FusedQGateKV = try pipe("qmv_q2_g64_fused_qgatekv")
+        pQmv4FusedQGateKV = try pipe("qmv_q4_g64_fused_qgatekv")
         pQmm2M4 = try pipe("qmm_q2_g64_m4_4row")
         pQmm4M4 = try pipe("qmm_q4_g64_m4_4row")
         pQmm2M8 = try pipe("qmm_q2_g64_m8_4row")
@@ -296,8 +322,8 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         pArgmaxStage1 = try pipe("muse_argmax_stage1_f16")
         pArgmaxStage2 = try pipe("muse_argmax_stage2_f16")
 
-        guard let pv = device.makeBuffer(length: 32 * 64 * 4, options: .storageModeShared),
-              let pi = device.makeBuffer(length: 32 * 64 * 4, options: .storageModeShared)
+        guard let pv = device.makeBuffer(length: maxArgmaxScratchElems * 4, options: .storageModeShared),
+              let pi = device.makeBuffer(length: maxArgmaxScratchElems * 4, options: .storageModeShared)
         else {
             throw NSError(domain: "WholeChip.QuantizedMetalOps", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Failed to allocate argmax scratch buffers"
@@ -307,40 +333,78 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         self.bufArgmaxPartIdx = pi
 
         // Dynamically compile Metal 4.1 Hardware NAX `uint2b_format` / `uint4b_format` kernels on M6+ (graceful fallback on older Macs)
+        var naxDiag: String? = nil
+        var lSum: MTLComputePipelineState? = nil
+        var lQ2_8: MTLComputePipelineState? = nil, lQ4_8: MTLComputePipelineState? = nil
+        var lQ2_4: MTLComputePipelineState? = nil, lQ4_4: MTLComputePipelineState? = nil
+        var lQ2N2: MTLComputePipelineState? = nil, lQ4N2: MTLComputePipelineState? = nil
+        var lQ2N4: MTLComputePipelineState? = nil, lQ4N4: MTLComputePipelineState? = nil
+        var lQ2GU: MTLComputePipelineState? = nil, lQ4GU: MTLComputePipelineState? = nil
+        var lQ2QKV: MTLComputePipelineState? = nil, lQ4QKV: MTLComputePipelineState? = nil
+        var lQ2Arg: MTLComputePipelineState? = nil, lQ4Arg: MTLComputePipelineState? = nil
+        var lSB0: MTLBuffer? = nil, lSB1: MTLBuffer? = nil
         if !forceMetal3, let v41 = MTLLanguageVersion(rawValue: 0x40001) {
             let naxOpts = MTLCompileOptions()
             naxOpts.languageVersion = v41
-            if let naxLib = try? device.makeLibrary(source: Self.metal41NAXSource, options: naxOpts),
-               let fnSum = naxLib.makeFunction(name: "nax_precompute_x_group_sums"),
-               let fnQ2SK8 = naxLib.makeFunction(name: "nax_hwq2_splitk8"),
-               let fnQ4SK8 = naxLib.makeFunction(name: "nax_hwq4_shuf_splitk8"),
-               let fnQ2SK4 = naxLib.makeFunction(name: "nax_hwq2_splitk4"),
-               let fnQ4SK4 = naxLib.makeFunction(name: "nax_hwq4_splitk4"),
-               let pSum = try? device.makeComputePipelineState(function: fnSum),
-               let pQ2_8 = try? device.makeComputePipelineState(function: fnQ2SK8),
-               let pQ4_8 = try? device.makeComputePipelineState(function: fnQ4SK8),
-               let pQ2_4 = try? device.makeComputePipelineState(function: fnQ2SK4),
-               let pQ4_4 = try? device.makeComputePipelineState(function: fnQ4SK4),
-               let sumBuf = device.makeBuffer(length: 16 * 1024 * 4, options: .storageModeShared)
-            {
-                self.pNAXPrecomputeSumX = pSum
-                self.pNAXQ2SplitK8 = pQ2_8
-                self.pNAXQ4SplitK8 = pQ4_8
-                self.pNAXQ2SplitK4 = pQ2_4
-                self.pNAXQ4SplitK4 = pQ4_4
-                self.bufNAXSumX = sumBuf
-            } else {
-                self.pNAXPrecomputeSumX = nil
-                self.pNAXQ2SplitK8 = nil; self.pNAXQ4SplitK8 = nil
-                self.pNAXQ2SplitK4 = nil; self.pNAXQ4SplitK4 = nil
-                self.bufNAXSumX = nil
+            do {
+                let naxLib = try device.makeLibrary(source: Self.metal41NAXSource, options: naxOpts)
+                guard let fnSum = naxLib.makeFunction(name: "nax_precompute_x_group_sums"),
+                      let fnQ2SK8 = naxLib.makeFunction(name: "nax_hwq2_splitk8"),
+                      let fnQ4SK8 = naxLib.makeFunction(name: "nax_hwq4_shuf_splitk8"),
+                      let fnQ2SK4 = naxLib.makeFunction(name: "nax_hwq2_splitk4"),
+                      let fnQ4SK4 = naxLib.makeFunction(name: "nax_hwq4_splitk4"),
+                      let fnQ2NP2 = naxLib.makeFunction(name: "nax_hwq2_npar2"),
+                      let fnQ4NP2 = naxLib.makeFunction(name: "nax_hwq4_npar2"),
+                      let fnQ2NP4 = naxLib.makeFunction(name: "nax_hwq2_npar4"),
+                      let fnQ4NP4 = naxLib.makeFunction(name: "nax_hwq4_npar4"),
+                      let fnQ2GU = naxLib.makeFunction(name: "nax_hwq2_gate_up_swiglu_sumx"),
+                      let fnQ4GU = naxLib.makeFunction(name: "nax_hwq4_gate_up_swiglu_sumx"),
+                      let fnQ2QKV = naxLib.makeFunction(name: "nax_hwq2_fused_qgatekv"),
+                      let fnQ4QKV = naxLib.makeFunction(name: "nax_hwq4_fused_qgatekv"),
+                      let fnQ2Arg = naxLib.makeFunction(name: "nax_hwq2_npar4_argmax"),
+                      let fnQ4Arg = naxLib.makeFunction(name: "nax_hwq4_npar4_argmax"),
+                      let sumBuf0 = device.makeBuffer(length: 16 * 1024 * 4, options: .storageModeShared),
+                      let sumBuf1 = device.makeBuffer(length: 16 * 1024 * 4, options: .storageModeShared)
+                else {
+                    throw NSError(domain: "WholeChip.QuantizedMetalOps", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing NAX function or sumBuf"])
+                }
+                lSum = try device.makeComputePipelineState(function: fnSum)
+                lQ2_8 = try device.makeComputePipelineState(function: fnQ2SK8)
+                lQ4_8 = try device.makeComputePipelineState(function: fnQ4SK8)
+                lQ2_4 = try device.makeComputePipelineState(function: fnQ2SK4)
+                lQ4_4 = try device.makeComputePipelineState(function: fnQ4SK4)
+                lQ2N2 = try device.makeComputePipelineState(function: fnQ2NP2)
+                lQ4N2 = try device.makeComputePipelineState(function: fnQ4NP2)
+                lQ2N4 = try device.makeComputePipelineState(function: fnQ2NP4)
+                lQ4N4 = try device.makeComputePipelineState(function: fnQ4NP4)
+                lQ2GU = try device.makeComputePipelineState(function: fnQ2GU)
+                lQ4GU = try device.makeComputePipelineState(function: fnQ4GU)
+                lQ2QKV = try device.makeComputePipelineState(function: fnQ2QKV)
+                lQ4QKV = try device.makeComputePipelineState(function: fnQ4QKV)
+                lQ2Arg = try device.makeComputePipelineState(function: fnQ2Arg)
+                lQ4Arg = try device.makeComputePipelineState(function: fnQ4Arg)
+                lSB0 = sumBuf0
+                lSB1 = sumBuf1
+            } catch {
+                naxDiag = "\(error)"
+                lSum = nil; lQ2_8 = nil; lQ4_8 = nil; lQ2_4 = nil; lQ4_4 = nil
+                lQ2N2 = nil; lQ4N2 = nil; lQ2N4 = nil; lQ4N4 = nil
+                lQ2GU = nil; lQ4GU = nil; lQ2QKV = nil; lQ4QKV = nil
+                lQ2Arg = nil; lQ4Arg = nil; lSB0 = nil; lSB1 = nil
             }
         } else {
-            self.pNAXPrecomputeSumX = nil
-            self.pNAXQ2SplitK8 = nil; self.pNAXQ4SplitK8 = nil
-            self.pNAXQ2SplitK4 = nil; self.pNAXQ4SplitK4 = nil
-            self.bufNAXSumX = nil
+            naxDiag = forceMetal3 ? "forced Metal 3" : "MTLLanguageVersion 4.1 unavailable"
         }
+        self.pNAXPrecomputeSumX = lSum
+        self.pNAXQ2SplitK8 = lQ2_8; self.pNAXQ4SplitK8 = lQ4_8
+        self.pNAXQ2SplitK4 = lQ2_4; self.pNAXQ4SplitK4 = lQ4_4
+        self.pNAXQ2NPar2 = lQ2N2; self.pNAXQ4NPar2 = lQ4N2
+        self.pNAXQ2NPar4 = lQ2N4; self.pNAXQ4NPar4 = lQ4N4
+        self.pNAXQ2GateUpSwiGLUSumX = lQ2GU; self.pNAXQ4GateUpSwiGLUSumX = lQ4GU
+        self.pNAXQ2FusedQGateKV = lQ2QKV; self.pNAXQ4FusedQGateKV = lQ4QKV
+        self.pNAXQ2NPar4Argmax = lQ2Arg; self.pNAXQ4NPar4Argmax = lQ4Arg
+        self.bufNAXSumX0 = lSB0; self.bufNAXSumX1 = lSB1
+        self.naxCompileDiagnostic = naxDiag
     }
 
     public func encodePrecomputeSumX(
@@ -352,7 +416,8 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     ) {
         // Only needed when Metal 4.1 NAX path will execute (M = 9..16); M = 2..8 uses faster register 4-row kernels!
         guard m >= 9, m <= 16, k % 64 == 0, (k / 64) <= 1024,
-              let pSum = pNAXPrecomputeSumX, let sumBuf = bufNAXSumX else { return }
+              let pSum = pNAXPrecomputeSumX, let sumBuf = bufNAXSumX0 else { return }
+        activeSumXIdx = 0
         let numGroups = k >> 6
         var sumDims = SIMD2<UInt32>(UInt32(m), UInt32(numGroups))
         enc.setComputePipelineState(pSum)
@@ -419,20 +484,34 @@ public final class QuantizedMetalOps: @unchecked Sendable {
             return
         }
 
-        // Metal 4.1 Hardware NAX `uint2b_format` / `uint4b_format` Split-K4 / Split-K8 path for M = 9..16
+        // Metal 4.1 Hardware NAX `uint2b_format` / `uint4b_format` path for M = 9..16:
+        // Zero-smem N-parallel (`npar4`: 128 rows/TG for huge N>=8192; `npar2`: 64 rows/TG for medium N>=512)
+        // eliminates Split-K TG memory & barriers and gives 2x-4x L1 reuse of X! Split-K4 only for tiny N<512.
         if m >= 9, m <= 16, K % 64 == 0, (K / 64) <= 1024,
-           let sumBuf = bufNAXSumX,
+           bufNAXSumX0 != nil,
            w.bits == .q2 || w.bits == .q4
         {
-            let useSK8 = (K >= 12288)
-            let chosenPipe: MTLComputePipelineState? = useSK8
-                ? ((w.bits == .q2) ? pNAXQ2SplitK8 : pNAXQ4SplitK8)
-                : ((w.bits == .q2) ? pNAXQ2SplitK4 : pNAXQ4SplitK4)
-            let tgWidth = useSK8 ? 256 : 128
+            let chosenPipe: MTLComputePipelineState?
+            let rowsPerTG: Int
+            let tgWidth: Int
+            if N >= 8192 {
+                chosenPipe = (w.bits == .q2) ? pNAXQ2NPar4 : pNAXQ4NPar4
+                rowsPerTG = 128
+                tgWidth = 128
+            } else if N >= 512 {
+                chosenPipe = (w.bits == .q2) ? pNAXQ2NPar2 : pNAXQ4NPar2
+                rowsPerTG = 64
+                tgWidth = 64
+            } else {
+                chosenPipe = (w.bits == .q2) ? pNAXQ2SplitK4 : pNAXQ4SplitK4
+                rowsPerTG = 32
+                tgWidth = 128
+            }
             if let pNAX = chosenPipe {
                 if !sumXPrecomputed {
                     encodePrecomputeSumX(encoder: enc, x: x, m: m, k: K, xOffset: xOffset)
                 }
+                guard let sumBuf = activeSumXBuf else { return }
                 var dims = SIMD3<UInt32>(UInt32(m), UInt32(N), UInt32(K))
                 enc.setComputePipelineState(pNAX)
                 enc.setBuffer(x, offset: xOffset, index: 0)
@@ -442,7 +521,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
                 enc.setBuffer(sumBuf, offset: 0, index: 4)
                 enc.setBuffer(y, offset: yOffset, index: 5)
                 enc.setBytes(&dims, length: MemoryLayout<SIMD3<UInt32>>.size, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: (N + 31) / 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+                enc.dispatchThreadgroups(MTLSize(width: (N + rowsPerTG - 1) / rowsPerTG, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
                 return
             }
         }
@@ -486,7 +565,8 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         precomputeSumX: Bool = false
     ) {
         var rp = (UInt32(m), UInt32(d), eps)
-        if precomputeSumX, m >= 9, m <= 16, d % 64 == 0, (d / 64) <= 1024, let sumBuf = bufNAXSumX {
+        if precomputeSumX, m >= 9, m <= 16, d % 64 == 0, (d / 64) <= 1024, let sumBuf = bufNAXSumX0 {
+            activeSumXIdx = 0
             enc.setComputePipelineState(pRMSNormSumX)
             enc.setBuffer(x, offset: 0, index: 0)
             enc.setBuffer(gamma, offset: 0, index: 1)
@@ -517,7 +597,8 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         precomputeSumX: Bool = false
     ) {
         var rp = (UInt32(m), UInt32(d), eps)
-        if precomputeSumX, m >= 9, m <= 16, d % 64 == 0, (d / 64) <= 1024, let sumBuf = bufNAXSumX {
+        if precomputeSumX, m >= 9, m <= 16, d % 64 == 0, (d / 64) <= 1024, let sumBuf = bufNAXSumX0 {
+            activeSumXIdx = 0
             enc.setComputePipelineState(pAddRMSNormSumX)
             enc.setBuffer(x, offset: 0, index: 0)
             enc.setBuffer(residual, offset: 0, index: 1)
@@ -614,10 +695,109 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         }
     }
 
+    /// Fused `Q + (optional Gate) + K + V` single-dispatch projection reading `x` ONCE!
+    /// Eliminates 3 dispatches/layer (156 dispatches on 52L) and avoids GPU wave-tail under-occupancy on tiny `wk`/`wv`.
+    public func encodeFusedQGateKV(
+        encoder enc: MTLComputeCommandEncoder,
+        x: MTLBuffer,
+        wq: QuantizedMetalMatrix,
+        wGate: QuantizedMetalMatrix?,
+        wk: QuantizedMetalMatrix,
+        wv: QuantizedMetalMatrix,
+        qOut: MTLBuffer,
+        gateOut: MTLBuffer,
+        kOut: MTLBuffer,
+        vOut: MTLBuffer,
+        m: Int,
+        sumXPrecomputed: Bool = false
+    ) {
+        let qN = wq.rows
+        let gN = wGate?.rows ?? 0
+        let kvN = wk.rows
+        let K = wq.cols
+        let bits = wq.bits
+        let sameBits = (wk.bits == bits) && (wv.bits == bits) && (wGate == nil || wGate!.bits == bits) && (wv.rows == kvN)
+        let wg = wGate ?? wq
+
+        // Fast M=1 fused QMV single dispatch (Q2: 16 rows/TG, Q4: 8 rows/TG)
+        if m == 1 && sameBits && (bits == .q2 || bits == .q4) && (qN % 16 == 0) && (gN % 16 == 0) && (kvN % 16 == 0) {
+            let totalN = qN + gN + 2 * kvN
+            var dims = (UInt32(1), UInt32(K), UInt32(qN), UInt32(gN), UInt32(kvN))
+            let rowsPerTG = (bits == .q2) ? 16 : 8
+            enc.setComputePipelineState(bits == .q2 ? pQmv2FusedQGateKV : pQmv4FusedQGateKV)
+            enc.setBuffer(x, offset: 0, index: 0)
+            enc.setBuffer(wq.weightBuffer, offset: wq.weightOffset, index: 1)
+            enc.setBuffer(wq.scalesBuffer, offset: wq.scalesOffset, index: 2)
+            enc.setBuffer(wq.biasesBuffer, offset: wq.biasesOffset, index: 3)
+            enc.setBuffer(qOut, offset: 0, index: 4)
+            enc.setBuffer(wg.weightBuffer, offset: wg.weightOffset, index: 5)
+            enc.setBuffer(wg.scalesBuffer, offset: wg.scalesOffset, index: 6)
+            enc.setBuffer(wg.biasesBuffer, offset: wg.biasesOffset, index: 7)
+            enc.setBuffer(gateOut, offset: 0, index: 8)
+            enc.setBuffer(wk.weightBuffer, offset: wk.weightOffset, index: 9)
+            enc.setBuffer(wk.scalesBuffer, offset: wk.scalesOffset, index: 10)
+            enc.setBuffer(wk.biasesBuffer, offset: wk.biasesOffset, index: 11)
+            enc.setBuffer(kOut, offset: 0, index: 12)
+            enc.setBuffer(wv.weightBuffer, offset: wv.weightOffset, index: 13)
+            enc.setBuffer(wv.scalesBuffer, offset: wv.scalesOffset, index: 14)
+            enc.setBuffer(wv.biasesBuffer, offset: wv.biasesOffset, index: 15)
+            enc.setBuffer(vOut, offset: 0, index: 16)
+            enc.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 17)
+            enc.dispatchThreadgroups(MTLSize(width: totalN / rowsPerTG, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            return
+        }
+
+        // Fast M=9..16 Metal 4.1 NAX zero-smem N-parallel (64 rows/TG) single dispatch!
+        if m >= 9, m <= 16, sameBits, (bits == .q2 || bits == .q4),
+           K % 64 == 0, (K / 64) <= 1024,
+           qN % 64 == 0, gN % 64 == 0, kvN % 64 == 0,
+           bufNAXSumX0 != nil,
+           let pNAX = (bits == .q2) ? pNAXQ2FusedQGateKV : pNAXQ4FusedQGateKV
+        {
+            if !sumXPrecomputed {
+                encodePrecomputeSumX(encoder: enc, x: x, m: m, k: K)
+            }
+            guard let sumBuf = activeSumXBuf else { return }
+            let totalN = qN + gN + 2 * kvN
+            var dims = (UInt32(m), UInt32(K), UInt32(qN), UInt32(gN), UInt32(kvN))
+            enc.setComputePipelineState(pNAX)
+            enc.setBuffer(x, offset: 0, index: 0)
+            enc.setBuffer(sumBuf, offset: 0, index: 1)
+            enc.setBuffer(wq.weightBuffer, offset: wq.weightOffset, index: 2)
+            enc.setBuffer(wq.scalesBuffer, offset: wq.scalesOffset, index: 3)
+            enc.setBuffer(wq.biasesBuffer, offset: wq.biasesOffset, index: 4)
+            enc.setBuffer(qOut, offset: 0, index: 5)
+            enc.setBuffer(wg.weightBuffer, offset: wg.weightOffset, index: 6)
+            enc.setBuffer(wg.scalesBuffer, offset: wg.scalesOffset, index: 7)
+            enc.setBuffer(wg.biasesBuffer, offset: wg.biasesOffset, index: 8)
+            enc.setBuffer(gateOut, offset: 0, index: 9)
+            enc.setBuffer(wk.weightBuffer, offset: wk.weightOffset, index: 10)
+            enc.setBuffer(wk.scalesBuffer, offset: wk.scalesOffset, index: 11)
+            enc.setBuffer(wk.biasesBuffer, offset: wk.biasesOffset, index: 12)
+            enc.setBuffer(kOut, offset: 0, index: 13)
+            enc.setBuffer(wv.weightBuffer, offset: wv.weightOffset, index: 14)
+            enc.setBuffer(wv.scalesBuffer, offset: wv.scalesOffset, index: 15)
+            enc.setBuffer(wv.biasesBuffer, offset: wv.biasesOffset, index: 16)
+            enc.setBuffer(vOut, offset: 0, index: 17)
+            enc.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 18)
+            enc.dispatchThreadgroups(MTLSize(width: totalN / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            return
+        }
+
+        // Fallback: separate linear projections
+        encodeLinear(encoder: enc, x: x, w: wq, y: qOut, m: m, sumXPrecomputed: sumXPrecomputed)
+        if let realGate = wGate {
+            encodeLinear(encoder: enc, x: x, w: realGate, y: gateOut, m: m, sumXPrecomputed: sumXPrecomputed)
+        }
+        encodeLinear(encoder: enc, x: x, w: wk, y: kOut, m: m, sumXPrecomputed: sumXPrecomputed)
+        encodeLinear(encoder: enc, x: x, w: wv, y: vOut, m: m, sumXPrecomputed: sumXPrecomputed)
+    }
+
     /// Fused SwiGLU FFN Gate+Up projection (`out = silu(x @ w1^T) * (x @ w3^T)`).
     /// - For `M == 1` (`Q2`/`Q4`): ONE fused QMV kernel reading `x` ONCE, writing `out` directly (zero `h1`/`h3` DRAM traffic!).
-    /// - For `M >= 2`: runs optimal quantized linears + fused `half4` `SwiGLU` (and optionally computes NAX `sumX`
-    ///   for `w2` inside the SwiGLU kernel itself!).
+    /// - For `M == 9..16` (`Q2`/`Q4` with Metal 4.1 NAX): ONE fused `W1+W3+SwiGLU+sumX(for W2)` NAX kernel
+    ///   (64 hidden rows/TG = exact 1 W2 quantization group -> eliminates 166 MB `h1`/`h3` traffic & 52 SwiGLU dispatches!).
+    /// - Fallback: optimal quantized linears + fused `half4` `SwiGLU` (+ optional NAX `sumX`).
     public func encodeFusedGateUpSwiGLU(
         encoder enc: MTLComputeCommandEncoder,
         x: MTLBuffer,
@@ -655,13 +835,46 @@ public final class QuantizedMetalOps: @unchecked Sendable {
             return
         }
 
+        // Fused Metal 4.1 NAX W1 + W3 + SwiGLU + sumX(for W2) for M = 9..16 (zero h1/h3 DRAM traffic, ping-pong sumX!)
+        if m >= 9, m <= 16, w1.bits == w3.bits, (w1.bits == .q2 || w1.bits == .q4),
+           K % 64 == 0, (K / 64) <= 1024, N % 64 == 0,
+           (!precomputeOutSumX || (N / 64) <= 1024),
+           bufNAXSumX0 != nil,
+           let pNAX = (w1.bits == .q2) ? pNAXQ2GateUpSwiGLUSumX : pNAXQ4GateUpSwiGLUSumX
+        {
+            if !sumXPrecomputed {
+                encodePrecomputeSumX(encoder: enc, x: x, m: m, k: K)
+            }
+            guard let sumIn = activeSumXBuf, let sumOut = altSumXBuf else { return }
+            var dims = SIMD4<UInt32>(UInt32(m), UInt32(N), UInt32(K), UInt32(precomputeOutSumX ? 1 : 0))
+            enc.setComputePipelineState(pNAX)
+            enc.setBuffer(x, offset: 0, index: 0)
+            enc.setBuffer(w1.weightBuffer, offset: w1.weightOffset, index: 1)
+            enc.setBuffer(w1.scalesBuffer, offset: w1.scalesOffset, index: 2)
+            enc.setBuffer(w1.biasesBuffer, offset: w1.biasesOffset, index: 3)
+            enc.setBuffer(w3.weightBuffer, offset: w3.weightOffset, index: 4)
+            enc.setBuffer(w3.scalesBuffer, offset: w3.scalesOffset, index: 5)
+            enc.setBuffer(w3.biasesBuffer, offset: w3.biasesOffset, index: 6)
+            enc.setBuffer(sumIn, offset: 0, index: 7)
+            enc.setBuffer(sumOut, offset: 0, index: 8)
+            enc.setBuffer(out, offset: 0, index: 9)
+            enc.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 10)
+            // 2 sg/TG x 32 hidden rows = 64 hidden rows/TG (= exact 1 W2 quantization group!)
+            enc.dispatchThreadgroups(MTLSize(width: N / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            if precomputeOutSumX {
+                activeSumXIdx = 1 - activeSumXIdx
+            }
+            return
+        }
+
         if !sumXPrecomputed && m >= 2 {
             encodePrecomputeSumX(encoder: enc, x: x, m: m, k: K)
         }
         encodeLinear(encoder: enc, x: x, w: w1, y: h1Scratch, m: m, sumXPrecomputed: true)
         encodeLinear(encoder: enc, x: x, w: w3, y: h3Scratch, m: m, sumXPrecomputed: true)
 
-        if precomputeOutSumX, m >= 9, m <= 16, N % 64 == 0, (N / 64) <= 1024, let sumBuf = bufNAXSumX {
+        if precomputeOutSumX, m >= 9, m <= 16, N % 64 == 0, (N / 64) <= 1024, let sumBuf = bufNAXSumX0 {
+            activeSumXIdx = 0
             let numGroups = N >> 6
             var sp = SIMD2<UInt32>(UInt32(m), UInt32(numGroups))
             enc.setComputePipelineState(pSwiGLUSumX)
@@ -742,7 +955,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
             enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 1)
             enc.setBuffer(outTokens, offset: 0, index: 2)
             enc.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else {
             var dims = (UInt32(m), UInt32(vocabSize), UInt32(0))
             enc.setComputePipelineState(pArgmaxRows)
@@ -753,6 +966,83 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         }
     }
 
+    /// Fused `LMHead + Block-Argmax` eliminating full `[m, vocabSize]` logits DRAM write+read (`13 MB` on M=16 V=202K!).
+    /// Falls back seamlessly to `encodeLinear` + `encodeArgmaxRows` on unsupported shapes or Metal 3.0.
+    public func encodeLinearArgmax(
+        encoder enc: MTLComputeCommandEncoder,
+        x: MTLBuffer,
+        w: QuantizedMetalMatrix,
+        logitsScratch: MTLBuffer,
+        outTokens: MTLBuffer,
+        m: Int,
+        sumXPrecomputed: Bool = false
+    ) {
+        let N = w.rows
+        let K = w.cols
+        if m == 1 && (w.bits == .q2 || w.bits == .q4) {
+            let rowsPerTG = (w.bits == .q2) ? 16 : 8
+            let numParts = (N + rowsPerTG - 1) / rowsPerTG
+            if numParts <= maxArgmaxScratchElems {
+                var dims = (UInt32(1), UInt32(N), UInt32(K))
+                enc.setComputePipelineState(w.bits == .q2 ? pQmv2Argmax : pQmv4Argmax)
+                enc.setBuffer(x, offset: 0, index: 0)
+                enc.setBuffer(w.weightBuffer, offset: w.weightOffset, index: 1)
+                enc.setBuffer(w.scalesBuffer, offset: w.scalesOffset, index: 2)
+                enc.setBuffer(w.biasesBuffer, offset: w.biasesOffset, index: 3)
+                enc.setBuffer(bufArgmaxPartVal, offset: 0, index: 4)
+                enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 5)
+                enc.setBytes(&dims, length: MemoryLayout.size(ofValue: dims), index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: numParts, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                var s2 = (UInt32(1), UInt32(N), UInt32(numParts))
+                enc.setComputePipelineState(pArgmaxStage2)
+                enc.setBuffer(bufArgmaxPartVal, offset: 0, index: 0)
+                enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 1)
+                enc.setBuffer(outTokens, offset: 0, index: 2)
+                enc.setBytes(&s2, length: MemoryLayout.size(ofValue: s2), index: 3)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                return
+            }
+        }
+
+        if m >= 9, m <= 16, K % 64 == 0, (K / 64) <= 1024,
+           (w.bits == .q2 || w.bits == .q4),
+           bufNAXSumX0 != nil,
+           let pNAX = (w.bits == .q2) ? pNAXQ2NPar4Argmax : pNAXQ4NPar4Argmax
+        {
+            let numParts = (N + 127) / 128
+            if m * numParts <= maxArgmaxScratchElems {
+                if !sumXPrecomputed {
+                    encodePrecomputeSumX(encoder: enc, x: x, m: m, k: K)
+                }
+                guard let sumBuf = activeSumXBuf else { return }
+                var dims = SIMD3<UInt32>(UInt32(m), UInt32(N), UInt32(K))
+                enc.setComputePipelineState(pNAX)
+                enc.setBuffer(x, offset: 0, index: 0)
+                enc.setBuffer(w.weightBuffer, offset: w.weightOffset, index: 1)
+                enc.setBuffer(w.scalesBuffer, offset: w.scalesOffset, index: 2)
+                enc.setBuffer(w.biasesBuffer, offset: w.biasesOffset, index: 3)
+                enc.setBuffer(sumBuf, offset: 0, index: 4)
+                enc.setBuffer(bufArgmaxPartVal, offset: 0, index: 5)
+                enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 6)
+                enc.setBytes(&dims, length: MemoryLayout<SIMD3<UInt32>>.size, index: 7)
+                enc.dispatchThreadgroups(MTLSize(width: numParts, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                var s2 = (UInt32(m), UInt32(N), UInt32(numParts))
+                enc.setComputePipelineState(pArgmaxStage2)
+                enc.setBuffer(bufArgmaxPartVal, offset: 0, index: 0)
+                enc.setBuffer(bufArgmaxPartIdx, offset: 0, index: 1)
+                enc.setBuffer(outTokens, offset: 0, index: 2)
+                enc.setBytes(&s2, length: MemoryLayout.size(ofValue: s2), index: 3)
+                enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                return
+            }
+        }
+
+        encodeLinear(encoder: enc, x: x, w: w, y: logitsScratch, m: m, sumXPrecomputed: sumXPrecomputed)
+        encodeArgmaxRows(encoder: enc, logits: logitsScratch, outTokens: outTokens, m: m, vocabSize: N)
+    }
+
     // MARK: - Complete Runtime-Compiled MSL Kernel Suite
 
     private static let mslSource = """
@@ -761,6 +1051,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     using namespace metal;
 
     struct QDims { uint M; uint N; uint K; };
+    struct FusedQKVDims { uint M; uint K; uint qN; uint gN; uint kvN; };
     struct RMSP { uint M; uint D; float eps; };
     struct RoPEP { uint M; uint numHeads; uint headDim; uint startPos; float theta; };
     struct KVW { uint M; uint kvHeads; uint headDim; uint startPos; uint capacity; };
@@ -843,7 +1134,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         }
     }
 
-    // 4-row-per-simdgroup Q2 M=1 GEMV (4 lanes/group, 1 uint32 = 16 weights/lane, factored sc*dot + bi*sumX -> 125-149 GB/s!)
+    // 4-row-per-simdgroup Q2 M=1 GEMV (2 lanes/group, uint2 = 32 weights/lane -> 256B coalesced wave loads, 2x fewer S/B loads!)
     kernel void qmv_q2_g64(
         device const half* X [[buffer(0)]],
         device const uint* W [[buffer(1)]],
@@ -862,28 +1153,38 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         uint r3 = min(row0 + 3, p.N - 1);
         uint numGroups = p.K >> 6;
         uint wStride = p.K >> 4;
-        uint gInWave = lane >> 2; // 0..7
-        uint sub = lane & 3;      // 0..3 -> 1 uint32 = 16 elems
+        uint gInWave = lane >> 1; // 0..15 (16 groups/wave!)
+        uint halfG = lane & 1;    // 0..1 -> uint2 = 32 elems
 
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint gBase = 0; gBase < numGroups; gBase += 8) {
+        for (uint gBase = 0; gBase < numGroups; gBase += 16) {
             uint g = gBase + gInWave;
             if (g < numGroups) {
-                uint kBase = (g << 6) + (sub << 4);
+                uint kBase = (g << 6) + (halfG << 5);
                 half4 x0 = *(device const half4*)(X + kBase + 0);
                 half4 x1 = *(device const half4*)(X + kBase + 4);
                 half4 x2 = *(device const half4*)(X + kBase + 8);
                 half4 x3 = *(device const half4*)(X + kBase + 12);
-                half4 sx4 = (x0 + x1) + (x2 + x3);
+                half4 x4 = *(device const half4*)(X + kBase + 16);
+                half4 x5 = *(device const half4*)(X + kBase + 20);
+                half4 x6 = *(device const half4*)(X + kBase + 24);
+                half4 x7 = *(device const half4*)(X + kBase + 28);
+                half4 sx4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
                 float sx = float(sx4.x + sx4.y) + float(sx4.z + sx4.w);
-                uint wOff = g * 4 + sub;
+                uint wOff = g * 4 + halfG * 2;
 
                 #define QMV_Q2_ROW(ACC, R) { \\
-                    uint pk = W[(R) * wStride + wOff]; \\
+                    uint2 pk2 = *(device const uint2*)(W + (R) * wStride + wOff); \\
+                    uint pk = pk2.x; \\
                     half4 qs = x0 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
                     qs += x1 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
                     qs += x2 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
                     qs += x3 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
+                    pk = pk2.y; \\
+                    qs += x4 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
+                    qs += x5 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
+                    qs += x6 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
+                    qs += x7 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
                     float qd = float(qs.x + qs.y) + float(qs.z + qs.w); \\
                     uint sbi = (R) * numGroups + g; \\
                     ACC = fma(qd, float(S[sbi]), fma(sx, float(B[sbi]), ACC)); \\
@@ -904,7 +1205,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         }
     }
 
-    // Fused W1 + W3 + SwiGLU Q2 M=1 GEMV (reads X ONCE, zero H1/H3 intermediate buffers!)
+    // Fused W1 + W3 + SwiGLU Q2 M=1 GEMV (2 lanes/group uint2, reads X ONCE, zero H1/H3 traffic!)
     kernel void qmv_q2_g64_gate_up_swiglu(
         device const half* X [[buffer(0)]],
         device const uint* W1 [[buffer(1)]], device const half* S1 [[buffer(2)]], device const half* B1 [[buffer(3)]],
@@ -920,28 +1221,38 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         uint row1 = min(row0 + 1, p.N - 1);
         uint numGroups = p.K >> 6;
         uint wStride = p.K >> 4;
-        uint gInWave = lane >> 2;
-        uint sub = lane & 3;
+        uint gInWave = lane >> 1;
+        uint halfG = lane & 1;
 
         float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-        for (uint gBase = 0; gBase < numGroups; gBase += 8) {
+        for (uint gBase = 0; gBase < numGroups; gBase += 16) {
             uint g = gBase + gInWave;
             if (g < numGroups) {
-                uint kBase = (g << 6) + (sub << 4);
+                uint kBase = (g << 6) + (halfG << 5);
                 half4 x0 = *(device const half4*)(X + kBase + 0);
                 half4 x1 = *(device const half4*)(X + kBase + 4);
                 half4 x2 = *(device const half4*)(X + kBase + 8);
                 half4 x3 = *(device const half4*)(X + kBase + 12);
-                half4 sx4 = (x0 + x1) + (x2 + x3);
+                half4 x4 = *(device const half4*)(X + kBase + 16);
+                half4 x5 = *(device const half4*)(X + kBase + 20);
+                half4 x6 = *(device const half4*)(X + kBase + 24);
+                half4 x7 = *(device const half4*)(X + kBase + 28);
+                half4 sx4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
                 float sx = float(sx4.x + sx4.y) + float(sx4.z + sx4.w);
-                uint wOff = g * 4 + sub;
+                uint wOff = g * 4 + halfG * 2;
 
                 #define QMV_Q2_PAIR(ACC, WBUF, SBUF, BBUF, R) { \\
-                    uint pk = WBUF[(R) * wStride + wOff]; \\
+                    uint2 pk2 = *(device const uint2*)(WBUF + (R) * wStride + wOff); \\
+                    uint pk = pk2.x; \\
                     half4 qs = x0 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
                     qs += x1 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
                     qs += x2 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
                     qs += x3 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
+                    pk = pk2.y; \\
+                    qs += x4 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
+                    qs += x5 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
+                    qs += x6 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
+                    qs += x7 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
                     float qd = float(qs.x + qs.y) + float(qs.z + qs.w); \\
                     uint sbi = (R) * numGroups + g; \\
                     ACC = fma(qd, float(SBUF[sbi]), fma(sx, float(BBUF[sbi]), ACC)); \\
@@ -958,6 +1269,325 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         if (lane == 0) {
             Y[row0] = half((g0 / (1.0f + exp(-g0))) * u0);
             if (row0 + 1 < p.N) Y[row0 + 1] = half((g1 / (1.0f + exp(-g1))) * u1);
+        }
+    }
+
+    // Fused M=1 Q2 LMHead + 16-row/TG Block-Argmax (eliminates bufLogits write+read!)
+    kernel void qmv_q2_g64_argmax(
+        device const half* X [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const half* S [[buffer(2)]],
+        device const half* B [[buffer(3)]],
+        device float* partVal [[buffer(4)]],
+        device uint* partIdx [[buffer(5)]],
+        constant QDims& p [[buffer(6)]],
+        uint tgId [[threadgroup_position_in_grid]],
+        uint sgId [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]
+    ) {
+        uint row0 = (tgId * 4 + sgId) * 4;
+        float bestV = -1e30f;
+        uint bestI = 0xFFFFFFFFu;
+        if (row0 < p.N) {
+            uint r1 = min(row0 + 1, p.N - 1);
+            uint r2 = min(row0 + 2, p.N - 1);
+            uint r3 = min(row0 + 3, p.N - 1);
+            uint numGroups = p.K >> 6;
+            uint wStride = p.K >> 4;
+            uint gInWave = lane >> 1;
+            uint halfG = lane & 1;
+
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (uint gBase = 0; gBase < numGroups; gBase += 16) {
+                uint g = gBase + gInWave;
+                if (g < numGroups) {
+                    uint kBase = (g << 6) + (halfG << 5);
+                    half4 x0 = *(device const half4*)(X + kBase + 0);
+                    half4 x1 = *(device const half4*)(X + kBase + 4);
+                    half4 x2 = *(device const half4*)(X + kBase + 8);
+                    half4 x3 = *(device const half4*)(X + kBase + 12);
+                    half4 x4 = *(device const half4*)(X + kBase + 16);
+                    half4 x5 = *(device const half4*)(X + kBase + 20);
+                    half4 x6 = *(device const half4*)(X + kBase + 24);
+                    half4 x7 = *(device const half4*)(X + kBase + 28);
+                    half4 sx4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                    float sx = float(sx4.x + sx4.y) + float(sx4.z + sx4.w);
+                    uint wOff = g * 4 + halfG * 2;
+
+                    #define QMV_Q2_ARG_ROW(ACC, R) { \\
+                        uint2 pk2 = *(device const uint2*)(W + (R) * wStride + wOff); \\
+                        uint pk = pk2.x; \\
+                        half4 qs = x0 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
+                        qs += x1 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
+                        qs += x2 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
+                        qs += x3 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
+                        pk = pk2.y; \\
+                        qs += x4 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
+                        qs += x5 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
+                        qs += x6 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
+                        qs += x7 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
+                        float qd = float(qs.x + qs.y) + float(qs.z + qs.w); \\
+                        uint sbi = (R) * numGroups + g; \\
+                        ACC = fma(qd, float(S[sbi]), fma(sx, float(B[sbi]), ACC)); \\
+                    }
+                    QMV_Q2_ARG_ROW(a0, row0);
+                    QMV_Q2_ARG_ROW(a1, r1);
+                    QMV_Q2_ARG_ROW(a2, r2);
+                    QMV_Q2_ARG_ROW(a3, r3);
+                    #undef QMV_Q2_ARG_ROW
+                }
+            }
+            a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+            if (lane == 0) {
+                float vals[4] = { float(half(a0)), float(half(a1)), float(half(a2)), float(half(a3)) };
+                #pragma unroll
+                for (uint i = 0; i < 4; i++) {
+                    uint r = row0 + i;
+                    if (r < p.N && (vals[i] > bestV || (vals[i] == bestV && r < bestI))) {
+                        bestV = vals[i]; bestI = r;
+                    }
+                }
+            }
+        }
+        threadgroup float sgV[4];
+        threadgroup uint sgI[4];
+        if (lane == 0) { sgV[sgId] = bestV; sgI[sgId] = bestI; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgId == 0 && lane == 0) {
+            float bv = sgV[0]; uint bi = sgI[0];
+            #pragma unroll
+            for (uint s = 1; s < 4; s++) {
+                if (sgV[s] > bv || (sgV[s] == bv && sgI[s] < bi)) { bv = sgV[s]; bi = sgI[s]; }
+            }
+            partVal[tgId] = bv;
+            partIdx[tgId] = bi;
+        }
+    }
+
+    // Fused M=1 Q4 LMHead + 8-row/TG Block-Argmax
+    kernel void qmv_q4_g64_argmax(
+        device const half* X [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const half* S [[buffer(2)]],
+        device const half* B [[buffer(3)]],
+        device float* partVal [[buffer(4)]],
+        device uint* partIdx [[buffer(5)]],
+        constant QDims& p [[buffer(6)]],
+        uint tgId [[threadgroup_position_in_grid]],
+        uint sgId [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]
+    ) {
+        uint row0 = (tgId * 4 + sgId) * 2;
+        float bestV = -1e30f;
+        uint bestI = 0xFFFFFFFFu;
+        if (row0 < p.N) {
+            uint r1 = min(row0 + 1, p.N - 1);
+            uint numGroups = p.K >> 6;
+            uint wStride = p.K >> 3;
+            uint gInWave = lane >> 2;
+            uint sub = lane & 3;
+
+            float a0 = 0.0f, a1 = 0.0f;
+            for (uint gBase = 0; gBase < numGroups; gBase += 8) {
+                uint g = gBase + gInWave;
+                if (g < numGroups) {
+                    uint kBase = (g << 6) + (sub << 4);
+                    half4 x0 = *(device const half4*)(X + kBase + 0);
+                    half4 x1 = *(device const half4*)(X + kBase + 4);
+                    half4 x2 = *(device const half4*)(X + kBase + 8);
+                    half4 x3 = *(device const half4*)(X + kBase + 12);
+                    half4 sx4 = (x0 + x1) + (x2 + x3);
+                    float sx = float(sx4.x + sx4.y) + float(sx4.z + sx4.w);
+                    uint wOff = g * 8 + sub * 2;
+
+                    #define QMV_Q4_ARG_ROW(ACC, R) { \\
+                        uint2 pk2 = *(device const uint2*)(W + (R) * wStride + wOff); \\
+                        uint pk = pk2.x; \\
+                        half4 qs = x0 * half4(half(pk & 0xFu), half((pk >> 4) & 0xFu), half((pk >> 8) & 0xFu), half((pk >> 12) & 0xFu)); \\
+                        qs += x1 * half4(half((pk >> 16) & 0xFu), half((pk >> 20) & 0xFu), half((pk >> 24) & 0xFu), half((pk >> 28) & 0xFu)); \\
+                        pk = pk2.y; \\
+                        qs += x2 * half4(half(pk & 0xFu), half((pk >> 4) & 0xFu), half((pk >> 8) & 0xFu), half((pk >> 12) & 0xFu)); \\
+                        qs += x3 * half4(half((pk >> 16) & 0xFu), half((pk >> 20) & 0xFu), half((pk >> 24) & 0xFu), half((pk >> 28) & 0xFu)); \\
+                        float qd = float(qs.x + qs.y) + float(qs.z + qs.w); \\
+                        uint sbi = (R) * numGroups + g; \\
+                        ACC = fma(qd, float(S[sbi]), fma(sx, float(B[sbi]), ACC)); \\
+                    }
+                    QMV_Q4_ARG_ROW(a0, row0);
+                    QMV_Q4_ARG_ROW(a1, r1);
+                    #undef QMV_Q4_ARG_ROW
+                }
+            }
+            a0 = simd_sum(a0); a1 = simd_sum(a1);
+            if (lane == 0) {
+                bestV = float(half(a0)); bestI = row0;
+                if (row0 + 1 < p.N) {
+                    float v1 = float(half(a1));
+                    if (v1 > bestV || (v1 == bestV && row0 + 1 < bestI)) { bestV = v1; bestI = row0 + 1; }
+                }
+            }
+        }
+        threadgroup float sgV[4];
+        threadgroup uint sgI[4];
+        if (lane == 0) { sgV[sgId] = bestV; sgI[sgId] = bestI; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgId == 0 && lane == 0) {
+            float bv = sgV[0]; uint bi = sgI[0];
+            #pragma unroll
+            for (uint s = 1; s < 4; s++) {
+                if (sgV[s] > bv || (sgV[s] == bv && sgI[s] < bi)) { bv = sgV[s]; bi = sgI[s]; }
+            }
+            partVal[tgId] = bv;
+            partIdx[tgId] = bi;
+        }
+    }
+
+    // Fused M=1 Q2 Q + (optional Gate) + K + V single dispatch (16 rows/TG, 2 lanes/group uint2, zero wave tail!)
+    kernel void qmv_q2_g64_fused_qgatekv(
+        device const half* X [[buffer(0)]],
+        device const uint* Wq [[buffer(1)]], device const half* Sq [[buffer(2)]], device const half* Bq [[buffer(3)]], device half* Yq [[buffer(4)]],
+        device const uint* Wg [[buffer(5)]], device const half* Sg [[buffer(6)]], device const half* Bg [[buffer(7)]], device half* Yg [[buffer(8)]],
+        device const uint* Wk [[buffer(9)]], device const half* Sk [[buffer(10)]], device const half* Bk [[buffer(11)]], device half* Yk [[buffer(12)]],
+        device const uint* Wv [[buffer(13)]], device const half* Sv [[buffer(14)]], device const half* Bv [[buffer(15)]], device half* Yv [[buffer(16)]],
+        constant FusedQKVDims& p [[buffer(17)]],
+        uint tgId [[threadgroup_position_in_grid]],
+        uint sgId [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]
+    ) {
+        uint gRow = (tgId * 4 + sgId) * 4;
+        device const uint* W;
+        device const half* S;
+        device const half* B;
+        device half* Y;
+        uint row0;
+        if (gRow < p.qN) {
+            W = Wq; S = Sq; B = Bq; Y = Yq; row0 = gRow;
+        } else if (gRow < p.qN + p.gN) {
+            W = Wg; S = Sg; B = Bg; Y = Yg; row0 = gRow - p.qN;
+        } else if (gRow < p.qN + p.gN + p.kvN) {
+            W = Wk; S = Sk; B = Bk; Y = Yk; row0 = gRow - p.qN - p.gN;
+        } else {
+            W = Wv; S = Sv; B = Bv; Y = Yv; row0 = gRow - p.qN - p.gN - p.kvN;
+        }
+        uint numGroups = p.K >> 6;
+        uint wStride = p.K >> 4;
+        uint gInWave = lane >> 1;
+        uint halfG = lane & 1;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint gBase = 0; gBase < numGroups; gBase += 16) {
+            uint g = gBase + gInWave;
+            if (g < numGroups) {
+                uint kBase = (g << 6) + (halfG << 5);
+                half4 x0 = *(device const half4*)(X + kBase + 0);
+                half4 x1 = *(device const half4*)(X + kBase + 4);
+                half4 x2 = *(device const half4*)(X + kBase + 8);
+                half4 x3 = *(device const half4*)(X + kBase + 12);
+                half4 x4 = *(device const half4*)(X + kBase + 16);
+                half4 x5 = *(device const half4*)(X + kBase + 20);
+                half4 x6 = *(device const half4*)(X + kBase + 24);
+                half4 x7 = *(device const half4*)(X + kBase + 28);
+                half4 sx4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                float sx = float(sx4.x + sx4.y) + float(sx4.z + sx4.w);
+                uint wOff = g * 4 + halfG * 2;
+
+                #define QMV_Q2_FQKV(ACC, R) { \\
+                    uint2 pk2 = *(device const uint2*)(W + (R) * wStride + wOff); \\
+                    uint pk = pk2.x; \\
+                    half4 qs = x0 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
+                    qs += x1 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
+                    qs += x2 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
+                    qs += x3 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
+                    pk = pk2.y; \\
+                    qs += x4 * half4(half(pk & 3u), half((pk >> 2) & 3u), half((pk >> 4) & 3u), half((pk >> 6) & 3u)); \\
+                    qs += x5 * half4(half((pk >> 8) & 3u), half((pk >> 10) & 3u), half((pk >> 12) & 3u), half((pk >> 14) & 3u)); \\
+                    qs += x6 * half4(half((pk >> 16) & 3u), half((pk >> 18) & 3u), half((pk >> 20) & 3u), half((pk >> 22) & 3u)); \\
+                    qs += x7 * half4(half((pk >> 24) & 3u), half((pk >> 26) & 3u), half((pk >> 28) & 3u), half((pk >> 30) & 3u)); \\
+                    float qd = float(qs.x + qs.y) + float(qs.z + qs.w); \\
+                    uint sbi = (R) * numGroups + g; \\
+                    ACC = fma(qd, float(S[sbi]), fma(sx, float(B[sbi]), ACC)); \\
+                }
+                QMV_Q2_FQKV(a0, row0);
+                QMV_Q2_FQKV(a1, row0 + 1);
+                QMV_Q2_FQKV(a2, row0 + 2);
+                QMV_Q2_FQKV(a3, row0 + 3);
+                #undef QMV_Q2_FQKV
+            }
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0) {
+            Y[row0] = half(a0);
+            Y[row0 + 1] = half(a1);
+            Y[row0 + 2] = half(a2);
+            Y[row0 + 3] = half(a3);
+        }
+    }
+
+    // Fused M=1 Q4 Q + (optional Gate) + K + V single dispatch (8 rows/TG)
+    kernel void qmv_q4_g64_fused_qgatekv(
+        device const half* X [[buffer(0)]],
+        device const uint* Wq [[buffer(1)]], device const half* Sq [[buffer(2)]], device const half* Bq [[buffer(3)]], device half* Yq [[buffer(4)]],
+        device const uint* Wg [[buffer(5)]], device const half* Sg [[buffer(6)]], device const half* Bg [[buffer(7)]], device half* Yg [[buffer(8)]],
+        device const uint* Wk [[buffer(9)]], device const half* Sk [[buffer(10)]], device const half* Bk [[buffer(11)]], device half* Yk [[buffer(12)]],
+        device const uint* Wv [[buffer(13)]], device const half* Sv [[buffer(14)]], device const half* Bv [[buffer(15)]], device half* Yv [[buffer(16)]],
+        constant FusedQKVDims& p [[buffer(17)]],
+        uint tgId [[threadgroup_position_in_grid]],
+        uint sgId [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]
+    ) {
+        uint gRow = (tgId * 4 + sgId) * 2;
+        device const uint* W;
+        device const half* S;
+        device const half* B;
+        device half* Y;
+        uint row0;
+        if (gRow < p.qN) {
+            W = Wq; S = Sq; B = Bq; Y = Yq; row0 = gRow;
+        } else if (gRow < p.qN + p.gN) {
+            W = Wg; S = Sg; B = Bg; Y = Yg; row0 = gRow - p.qN;
+        } else if (gRow < p.qN + p.gN + p.kvN) {
+            W = Wk; S = Sk; B = Bk; Y = Yk; row0 = gRow - p.qN - p.gN;
+        } else {
+            W = Wv; S = Sv; B = Bv; Y = Yv; row0 = gRow - p.qN - p.gN - p.kvN;
+        }
+        uint numGroups = p.K >> 6;
+        uint wStride = p.K >> 3;
+        uint gInWave = lane >> 2;
+        uint sub = lane & 3;
+
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint gBase = 0; gBase < numGroups; gBase += 8) {
+            uint g = gBase + gInWave;
+            if (g < numGroups) {
+                uint kBase = (g << 6) + (sub << 4);
+                half4 x0 = *(device const half4*)(X + kBase + 0);
+                half4 x1 = *(device const half4*)(X + kBase + 4);
+                half4 x2 = *(device const half4*)(X + kBase + 8);
+                half4 x3 = *(device const half4*)(X + kBase + 12);
+                half4 sx4 = (x0 + x1) + (x2 + x3);
+                float sx = float(sx4.x + sx4.y) + float(sx4.z + sx4.w);
+                uint wOff = g * 8 + sub * 2;
+
+                #define QMV_Q4_FQKV(ACC, R) { \\
+                    uint2 pk2 = *(device const uint2*)(W + (R) * wStride + wOff); \\
+                    uint pk = pk2.x; \\
+                    half4 qs = x0 * half4(half(pk & 0xFu), half((pk >> 4) & 0xFu), half((pk >> 8) & 0xFu), half((pk >> 12) & 0xFu)); \\
+                    qs += x1 * half4(half((pk >> 16) & 0xFu), half((pk >> 20) & 0xFu), half((pk >> 24) & 0xFu), half((pk >> 28) & 0xFu)); \\
+                    pk = pk2.y; \\
+                    qs += x2 * half4(half(pk & 0xFu), half((pk >> 4) & 0xFu), half((pk >> 8) & 0xFu), half((pk >> 12) & 0xFu)); \\
+                    qs += x3 * half4(half((pk >> 16) & 0xFu), half((pk >> 20) & 0xFu), half((pk >> 24) & 0xFu), half((pk >> 28) & 0xFu)); \\
+                    float qd = float(qs.x + qs.y) + float(qs.z + qs.w); \\
+                    uint sbi = (R) * numGroups + g; \\
+                    ACC = fma(qd, float(S[sbi]), fma(sx, float(B[sbi]), ACC)); \\
+                }
+                QMV_Q4_FQKV(a0, row0);
+                QMV_Q4_FQKV(a1, row0 + 1);
+                #undef QMV_Q4_FQKV
+            }
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1);
+        if (lane == 0) {
+            Y[row0] = half(a0);
+            Y[row0 + 1] = half(a1);
         }
     }
 
@@ -2353,28 +2983,44 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     ) {
         if (row >= p.M) return;
         uint numParts = p.K;
-        float v = (tid < numParts) ? partVal[row * numParts + tid] : -1e30f;
-        uint idx = (tid < numParts) ? partIdx[row * numParts + tid] : 0xFFFFFFFFu;
+        uint base = row * numParts;
+        float v = -1e30f;
+        uint idx = 0xFFFFFFFFu;
+        for (uint i = tid; i < numParts; i += 256) {
+            float ov = partVal[base + i];
+            uint oi = partIdx[base + i];
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
         #pragma unroll
         for (uint off = 16; off > 0; off >>= 1) {
             float ov = simd_shuffle_down(v, off);
             uint oi = simd_shuffle_down(idx, off);
             if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
         }
-        threadgroup float sgVal[2];
-        threadgroup uint sgIdx[2];
+        threadgroup float sgVal[8];
+        threadgroup uint sgIdx[8];
         if (lane == 0) { sgVal[sgId] = v; sgIdx[sgId] = idx; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint bestI = (sgVal[1] > sgVal[0] || (sgVal[1] == sgVal[0] && sgIdx[1] < sgIdx[0])) ? sgIdx[1] : sgIdx[0];
-            outTokens[row] = bestI;
+        if (sgId == 0) {
+            float bv = (lane < 8) ? sgVal[lane] : -1e30f;
+            uint bi = (lane < 8) ? sgIdx[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint off = 4; off > 0; off >>= 1) {
+                float ov = simd_shuffle_down(bv, off);
+                uint oi = simd_shuffle_down(bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) outTokens[row] = bi;
         }
     }
     """
 
-    /// Metal 4.1 (`0x40001`) Native Hardware NAX `uint2b_format` & `uint4b_format` Split-K4 / Split-K8 / M=8 `matmul2d` kernels
-    /// for Apple M6+ (`applegpu_g18g`, macOS 27.2+). Zero software bit-unpacking — packed 2-bit and 4-bit MLX
-    /// `groupSize=64` weights feed straight into the M6 NAX matrix engine!
+    /// Metal 4.1 (`0x40001`) Native Hardware NAX `uint2b_format` & `uint4b_format` kernels for Apple M6+ (`applegpu_g18g`):
+    /// - Zero-smem N-parallel `npar2`/`npar4` (64 & 128 rows/TG, 0 B TG mem, 0 barriers, 2x–4x L1 X reuse!)
+    /// - Fused `W1 + W3 + SwiGLU + sumX(for W2)` (64 hidden rows/TG = exact 1 W2 group, zero H1/H3 DRAM traffic!)
+    /// - Fused `Q + Gate + K + V` single dispatch (eliminates 156 dispatches & wk/wv GPU wave tail!)
+    /// - Fused `LMHead + Block-Argmax` (128 rows/TG -> eliminates 13 MB bufLogits traffic!)
+    /// - `relaxed = false` + dynamic `.slice()` + 4-group unrolled `half4` S/B & `float4` sumX + packed `half2` 1-shuffle!
     private static let metal41NAXSource = """
     #include <metal_stdlib>
     #include <metal_packed_numeric>
@@ -2382,6 +3028,32 @@ public final class QuantizedMetalOps: @unchecked Sendable {
     #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
     using namespace metal;
     using namespace mpp::tensor_ops;
+
+    struct FusedQKVDims { uint M; uint K; uint qN; uint gN; uint kvN; };
+
+    #define NAX_ACCUM_LANE(J, SB_U, SX0, SX1) { \\
+        half2 _sb2 = as_type<half2>(simd_shuffle((SB_U), nLoc[(J)])); \\
+        float _sc = float(_sb2.x), _bi = float(_sb2.y); \\
+        acc[(J)]     = fma(tmp[(J)],     _sc, fma(_bi, (SX0), acc[(J)])); \\
+        acc[(J) + 4] = fma(tmp[(J) + 4], _sc, fma(_bi, (SX1), acc[(J) + 4])); \\
+    }
+
+    #define NAX_GROUP_FAST2X8_W(WT, K_OFF, SB_U, SX_U) { \\
+        auto _mA = A.slice((K_OFF), 0); \\
+        auto _mW = (WT).slice((K_OFF), nBase); \\
+        op.run(_mA, _mW, tmp); \\
+        float _sx0 = simd_shuffle((SX_U), mLoc[0]); \\
+        float _sx1 = simd_shuffle((SX_U), mLoc[4]); \\
+        NAX_ACCUM_LANE(0, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(1, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(2, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(3, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(8, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(9, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(10, (SB_U), _sx0, _sx1); \\
+        NAX_ACCUM_LANE(11, (SB_U), _sx0, _sx1); \\
+    }
+    #define NAX_GROUP_FAST2X8(K_OFF, SB_U, SX_U) NAX_GROUP_FAST2X8_W(W, K_OFF, SB_U, SX_U)
 
     kernel void nax_precompute_x_group_sums(
         device const half* X [[buffer(0)]],
@@ -2400,23 +3072,22 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         sumX[m * d.y + g] = float(s4.x + s4.y) + float(s4.z + s4.w);
     }
 
-    // Split-K4 M=9..16 NAX kernel: 128 threads (4 sg), 8 KB TG mem (2x occupancy vs Split-K8!), parallel 4-sg reduction!
-    template<typename QFmt>
-    inline void nax_hwq_splitk4_impl(
+    // Zero-smem N-parallel M=9..16 NAX kernel: SG_PER_TG simdgroups x 32 rows/sg = 64 or 128 rows/TG,
+    // 0 B TG mem, 0 barriers, 2x-4x L1 reuse of X, 4-group half4 S/B + float4 sumX + packed half2 1-shuffle!
+    template<typename QFmt, uint SG_PER_TG>
+    inline void nax_hwq_npar_impl(
         device half* X_ptr, device uchar* W_ptr, device half* S_ptr, device half* B_ptr,
         device const float* sumX_ptr, device half* Y_ptr, uint3 d,
-        uint tgId, uint sgId, uint lane, threadgroup float* red
+        uint tgId, uint sgId, uint lane
     ) {
         int M = int(d.x), N = int(d.y), K = int(d.z);
-        int nBase = int(tgId) * 32;
+        int nBase = int(tgId * SG_PER_TG + sgId) * 32;
         if (nBase >= N) return;
         int numGroups = K >> 6;
-        int gStart = (int(sgId) * numGroups) >> 2;
-        int gEnd   = ((int(sgId) + 1) * numGroups) >> 2;
 
         auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ptr, dextents<int32_t, 2>(K, M));
         auto W = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W_ptr, dextents<int32_t, 2>(K, N));
-        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply);
+        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
         auto mA0 = A.slice(0, 0);
         auto mW0 = W.slice(0, nBase);
@@ -2452,35 +3123,30 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         int sxRowBase = mRowValid ? int(lane) * numGroups : 0;
 
         if (fast2x8) {
-            for (int g = gStart; g < gEnd; g++) {
-                float myS = rowValid ? float(S_ptr[sbRowBase + g]) : 0.0f;
-                float myB = rowValid ? float(B_ptr[sbRowBase + g]) : 0.0f;
-                float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
-                int kOff = g << 6;
-                auto mA = A.slice(kOff, 0);
-                auto mW = W.slice(kOff, nBase);
-                op.run(mA, mW, tmp);
-                float sx0 = simd_shuffle(mySX, mLoc[0]);
-                float sx1 = simd_shuffle(mySX, mLoc[4]);
-                #pragma clang loop unroll(full)
-                for (uint16_t j = 0; j < 4; ++j) {
-                    float sc = simd_shuffle(myS, nLoc[j]);
-                    float bi = simd_shuffle(myB, nLoc[j]);
-                    acc[j]     = fma(tmp[j],     sc, fma(bi, sx0, acc[j]));
-                    acc[j + 4] = fma(tmp[j + 4], sc, fma(bi, sx1, acc[j + 4]));
+            if ((numGroups & 3) == 0) {
+                for (int g = 0; g < numGroups; g += 4) {
+                    half4 s4 = rowValid ? *(device const half4*)(S_ptr + sbRowBase + g) : half4(0);
+                    half4 b4 = rowValid ? *(device const half4*)(B_ptr + sbRowBase + g) : half4(0);
+                    float4 sx4 = mRowValid ? *(device const float4*)(sumX_ptr + sxRowBase + g) : float4(0);
+                    uint sb0 = as_type<uint>(half2(s4.x, b4.x));
+                    uint sb1 = as_type<uint>(half2(s4.y, b4.y));
+                    uint sb2 = as_type<uint>(half2(s4.z, b4.z));
+                    uint sb3 = as_type<uint>(half2(s4.w, b4.w));
+                    NAX_GROUP_FAST2X8((g + 0) << 6, sb0, sx4.x);
+                    NAX_GROUP_FAST2X8((g + 1) << 6, sb1, sx4.y);
+                    NAX_GROUP_FAST2X8((g + 2) << 6, sb2, sx4.z);
+                    NAX_GROUP_FAST2X8((g + 3) << 6, sb3, sx4.w);
                 }
-                #pragma clang loop unroll(full)
-                for (uint16_t j = 8; j < 12; ++j) {
-                    float sc = simd_shuffle(myS, nLoc[j]);
-                    float bi = simd_shuffle(myB, nLoc[j]);
-                    acc[j]     = fma(tmp[j],     sc, fma(bi, sx0, acc[j]));
-                    acc[j + 4] = fma(tmp[j + 4], sc, fma(bi, sx1, acc[j + 4]));
+            } else {
+                for (int g = 0; g < numGroups; g++) {
+                    uint sb = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
+                    float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
+                    NAX_GROUP_FAST2X8(g << 6, sb, mySX);
                 }
             }
         } else {
-            for (int g = gStart; g < gEnd; g++) {
-                float myS = rowValid ? float(S_ptr[sbRowBase + g]) : 0.0f;
-                float myB = rowValid ? float(B_ptr[sbRowBase + g]) : 0.0f;
+            for (int g = 0; g < numGroups; g++) {
+                uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
                 float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
                 int kOff = g << 6;
                 auto mA = A.slice(kOff, 0);
@@ -2488,10 +3154,409 @@ public final class QuantizedMetalOps: @unchecked Sendable {
                 op.run(mA, mW, tmp);
                 #pragma clang loop unroll(full)
                 for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-                    float sc = simd_shuffle(myS, nLoc[i]);
-                    float bi = simd_shuffle(myB, nLoc[i]);
+                    half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
                     float sx = simd_shuffle(mySX, mLoc[i]);
-                    acc[i] = fma(tmp[i], sc, fma(bi, sx, acc[i]));
+                    acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
+                }
+            }
+        }
+
+        // Direct register-to-global write (0 B TG mem, 0 barriers!)
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (valid[i]) Y_ptr[int(mLoc[i]) * N + nBase + int(nLoc[i])] = half(acc[i]);
+        }
+    }
+
+    // Fused W1 + W3 + SwiGLU + sumXOut(for W2) NAX kernel: 2 sg/TG x 32 = 64 hidden rows/TG = exact 1 W2 quant group!
+    // Low-register 2-loop using 4 KB sH1 (0 register spill, eliminates 166 MB H1/H3 DRAM traffic & 52 SwiGLU dispatches!)
+    template<typename QFmt>
+    inline void nax_hwq_gate_up_swiglu_sumx_impl(
+        device half* X_ptr,
+        device uchar* W1_ptr, device half* S1_ptr, device half* B1_ptr,
+        device uchar* W3_ptr, device half* S3_ptr, device half* B3_ptr,
+        device const float* sumXIn, device float* sumXOut, device half* Y_ptr,
+        uint4 d, uint tgId, uint sgId, uint lane,
+        threadgroup float* sH1
+    ) {
+        int M = int(d.x), N = int(d.y), K = int(d.z);
+        uint writeSumX = d.w;
+        int nBase = int(tgId) * 64 + int(sgId) * 32;
+        if (nBase >= N) return;
+        int numGroups = K >> 6;
+
+        auto A  = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ptr, dextents<int32_t, 2>(K, M));
+        auto W1 = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W1_ptr, dextents<int32_t, 2>(K, N));
+        auto W3 = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W3_ptr, dextents<int32_t, 2>(K, N));
+        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroup> op;
+        auto mA0 = A.slice(0, 0);
+        auto mW0 = W1.slice(0, nBase);
+        auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA0)>, remove_addrspace_t<decltype(mW0)>, float>();
+        auto tmp = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA0)>, remove_addrspace_t<decltype(mW0)>, float>();
+
+        ushort nLoc[16], mLoc[16];
+        bool valid[16];
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            acc[i] = 0.0f;
+            if (acc.is_valid_element(i)) {
+                auto idx = acc.get_multidimensional_index(i);
+                nLoc[i] = ushort(idx[0]);
+                mLoc[i] = ushort(idx[1]);
+                valid[i] = (nBase + int(idx[0]) < N) && (int(idx[1]) < M);
+            } else { nLoc[i] = 0; mLoc[i] = 0; valid[i] = false; }
+        }
+
+        bool fast2x8 = (acc.get_capacity() == 16) &&
+            (mLoc[0] == mLoc[1] && mLoc[0] == mLoc[2] && mLoc[0] == mLoc[3] &&
+             mLoc[4] == mLoc[5] && mLoc[4] == mLoc[6] && mLoc[4] == mLoc[7] &&
+             mLoc[0] == mLoc[8] && mLoc[0] == mLoc[9] && mLoc[0] == mLoc[10] && mLoc[0] == mLoc[11] &&
+             mLoc[4] == mLoc[12] && mLoc[4] == mLoc[13] && mLoc[4] == mLoc[14] && mLoc[4] == mLoc[15] &&
+             nLoc[0] == nLoc[4] && nLoc[1] == nLoc[5] && nLoc[2] == nLoc[6] && nLoc[3] == nLoc[7] &&
+             nLoc[8] == nLoc[12] && nLoc[9] == nLoc[13] && nLoc[10] == nLoc[14] && nLoc[11] == nLoc[15]);
+
+        int myRow = nBase + int(lane);
+        bool rowValid = myRow < N;
+        int sbRowBase = rowValid ? myRow * numGroups : 0;
+        bool mRowValid = int(lane) < M;
+        int sxRowBase = mRowValid ? int(lane) * numGroups : 0;
+
+        // Pass 1: H1 = X @ W1^T -> store into 4 KB threadgroup sH1
+        if (fast2x8 && (numGroups & 3) == 0) {
+            for (int g = 0; g < numGroups; g += 4) {
+                half4 s4 = rowValid ? *(device const half4*)(S1_ptr + sbRowBase + g) : half4(0);
+                half4 b4 = rowValid ? *(device const half4*)(B1_ptr + sbRowBase + g) : half4(0);
+                float4 sx4 = mRowValid ? *(device const float4*)(sumXIn + sxRowBase + g) : float4(0);
+                uint sb0 = as_type<uint>(half2(s4.x, b4.x));
+                uint sb1 = as_type<uint>(half2(s4.y, b4.y));
+                uint sb2 = as_type<uint>(half2(s4.z, b4.z));
+                uint sb3 = as_type<uint>(half2(s4.w, b4.w));
+                NAX_GROUP_FAST2X8_W(W1, (g + 0) << 6, sb0, sx4.x);
+                NAX_GROUP_FAST2X8_W(W1, (g + 1) << 6, sb1, sx4.y);
+                NAX_GROUP_FAST2X8_W(W1, (g + 2) << 6, sb2, sx4.z);
+                NAX_GROUP_FAST2X8_W(W1, (g + 3) << 6, sb3, sx4.w);
+            }
+        } else {
+            for (int g = 0; g < numGroups; g++) {
+                uint mySB = rowValid ? as_type<uint>(half2(S1_ptr[sbRowBase + g], B1_ptr[sbRowBase + g])) : 0u;
+                float mySX = mRowValid ? sumXIn[sxRowBase + g] : 0.0f;
+                int kOff = g << 6;
+                auto mA = A.slice(kOff, 0);
+                auto mW = W1.slice(kOff, nBase);
+                op.run(mA, mW, tmp);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
+                    float sx = simd_shuffle(mySX, mLoc[i]);
+                    acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
+                }
+            }
+        }
+        threadgroup float* myH = sH1 + int(sgId) * 512;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (valid[i]) myH[int(mLoc[i]) * 32 + int(nLoc[i])] = acc[i];
+            acc[i] = 0.0f;
+        }
+
+        // Pass 2: H3 = X @ W3^T (X stays L2-resident!) -> compute SwiGLU in registers & overwrite myH
+        if (fast2x8 && (numGroups & 3) == 0) {
+            for (int g = 0; g < numGroups; g += 4) {
+                half4 s4 = rowValid ? *(device const half4*)(S3_ptr + sbRowBase + g) : half4(0);
+                half4 b4 = rowValid ? *(device const half4*)(B3_ptr + sbRowBase + g) : half4(0);
+                float4 sx4 = mRowValid ? *(device const float4*)(sumXIn + sxRowBase + g) : float4(0);
+                uint sb0 = as_type<uint>(half2(s4.x, b4.x));
+                uint sb1 = as_type<uint>(half2(s4.y, b4.y));
+                uint sb2 = as_type<uint>(half2(s4.z, b4.z));
+                uint sb3 = as_type<uint>(half2(s4.w, b4.w));
+                NAX_GROUP_FAST2X8_W(W3, (g + 0) << 6, sb0, sx4.x);
+                NAX_GROUP_FAST2X8_W(W3, (g + 1) << 6, sb1, sx4.y);
+                NAX_GROUP_FAST2X8_W(W3, (g + 2) << 6, sb2, sx4.z);
+                NAX_GROUP_FAST2X8_W(W3, (g + 3) << 6, sb3, sx4.w);
+            }
+        } else {
+            for (int g = 0; g < numGroups; g++) {
+                uint mySB = rowValid ? as_type<uint>(half2(S3_ptr[sbRowBase + g], B3_ptr[sbRowBase + g])) : 0u;
+                float mySX = mRowValid ? sumXIn[sxRowBase + g] : 0.0f;
+                int kOff = g << 6;
+                auto mA = A.slice(kOff, 0);
+                auto mW = W3.slice(kOff, nBase);
+                op.run(mA, mW, tmp);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
+                    float sx = simd_shuffle(mySX, mLoc[i]);
+                    acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (valid[i]) {
+                int idx = int(mLoc[i]) * 32 + int(nLoc[i]);
+                float v1 = myH[idx];
+                myH[idx] = float(half((v1 / (1.0f + exp(-v1))) * acc[i]));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Coalesced 64-byte global write to Y_ptr + exact 64-element FP16 row sum -> sumXOut!
+        int numGroupsOut = N >> 6;
+        for (int m = int(sgId); m < M; m += 2) {
+            int col0 = int(tgId) * 64 + int(lane);
+            int col1 = col0 + 32;
+            half h0 = (col0 < N) ? half(sH1[m * 32 + int(lane)]) : half(0);
+            half h1 = (col1 < N) ? half(sH1[512 + m * 32 + int(lane)]) : half(0);
+            if (col0 < N) Y_ptr[m * N + col0] = h0;
+            if (col1 < N) Y_ptr[m * N + col1] = h1;
+            if (writeSumX != 0) {
+                float s = simd_sum(float(h0) + float(h1));
+                if (lane == 0) sumXOut[m * numGroupsOut + int(tgId)] = s;
+            }
+        }
+    }
+
+    // Fused Q + (optional Gate) + K + V single dispatch (zero-smem N-parallel 2 sg x 32 = 64 rows/TG!)
+    template<typename QFmt>
+    inline void nax_hwq_fused_qgatekv_impl(
+        device half* X_ptr, device const float* sumX_ptr,
+        device uchar* Wq, device half* Sq, device half* Bq, device half* Yq,
+        device uchar* Wg, device half* Sg, device half* Bg, device half* Yg,
+        device uchar* Wk, device half* Sk, device half* Bk, device half* Yk,
+        device uchar* Wv, device half* Sv, device half* Bv, device half* Yv,
+        FusedQKVDims p, uint tgId, uint sgId, uint lane
+    ) {
+        uint rowBlock = tgId * 64;
+        device uchar* W_ptr;
+        device half* S_ptr;
+        device half* B_ptr;
+        device half* Y_ptr;
+        uint localTG, localN;
+        if (rowBlock < p.qN) {
+            W_ptr = Wq; S_ptr = Sq; B_ptr = Bq; Y_ptr = Yq;
+            localTG = rowBlock >> 6; localN = p.qN;
+        } else if (rowBlock < p.qN + p.gN) {
+            W_ptr = Wg; S_ptr = Sg; B_ptr = Bg; Y_ptr = Yg;
+            localTG = (rowBlock - p.qN) >> 6; localN = p.gN;
+        } else if (rowBlock < p.qN + p.gN + p.kvN) {
+            W_ptr = Wk; S_ptr = Sk; B_ptr = Bk; Y_ptr = Yk;
+            localTG = (rowBlock - p.qN - p.gN) >> 6; localN = p.kvN;
+        } else {
+            W_ptr = Wv; S_ptr = Sv; B_ptr = Bv; Y_ptr = Yv;
+            localTG = (rowBlock - p.qN - p.gN - p.kvN) >> 6; localN = p.kvN;
+        }
+        nax_hwq_npar_impl<QFmt, 2>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, Y_ptr, uint3(p.M, localN, p.K), localTG, sgId, lane);
+    }
+
+    // Fused LMHead + Block-Argmax NAX kernel: 4 sg/TG x 32 rows = 128 rows/TG, 4 KB sOut, eliminates 13 MB bufLogits!
+    template<typename QFmt>
+    inline void nax_hwq_npar4_argmax_impl(
+        device half* X_ptr, device uchar* W_ptr, device half* S_ptr, device half* B_ptr,
+        device const float* sumX_ptr, device float* partVal, device uint* partIdx,
+        uint3 d, uint tgId, uint sgId, uint lane,
+        threadgroup half* sOut, threadgroup float* sgV, threadgroup uint* sgI
+    ) {
+        int M = int(d.x), N = int(d.y), K = int(d.z);
+        uint numParts = (d.y + 127u) >> 7;
+        int nBase = int(tgId * 4 + sgId) * 32;
+        int numGroups = K >> 6;
+
+        threadgroup half* myOut = sOut + int(sgId) * 512;
+        if (nBase < N) {
+            auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ptr, dextents<int32_t, 2>(K, M));
+            auto W = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W_ptr, dextents<int32_t, 2>(K, N));
+            constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+            matmul2d<desc, execution_simdgroup> op;
+            auto mA0 = A.slice(0, 0);
+            auto mW0 = W.slice(0, nBase);
+            auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA0)>, remove_addrspace_t<decltype(mW0)>, float>();
+            auto tmp = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA0)>, remove_addrspace_t<decltype(mW0)>, float>();
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+            ushort nLoc[16], mLoc[16];
+            bool valid[16];
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    auto idx = acc.get_multidimensional_index(i);
+                    nLoc[i] = ushort(idx[0]);
+                    mLoc[i] = ushort(idx[1]);
+                    valid[i] = (nBase + int(idx[0]) < N) && (int(idx[1]) < M);
+                } else { nLoc[i] = 0; mLoc[i] = 0; valid[i] = false; }
+            }
+
+            bool fast2x8 = (acc.get_capacity() == 16) &&
+                (mLoc[0] == mLoc[1] && mLoc[0] == mLoc[2] && mLoc[0] == mLoc[3] &&
+                 mLoc[4] == mLoc[5] && mLoc[4] == mLoc[6] && mLoc[4] == mLoc[7] &&
+                 mLoc[0] == mLoc[8] && mLoc[0] == mLoc[9] && mLoc[0] == mLoc[10] && mLoc[0] == mLoc[11] &&
+                 mLoc[4] == mLoc[12] && mLoc[4] == mLoc[13] && mLoc[4] == mLoc[14] && mLoc[4] == mLoc[15] &&
+                 nLoc[0] == nLoc[4] && nLoc[1] == nLoc[5] && nLoc[2] == nLoc[6] && nLoc[3] == nLoc[7] &&
+                 nLoc[8] == nLoc[12] && nLoc[9] == nLoc[13] && nLoc[10] == nLoc[14] && nLoc[11] == nLoc[15]);
+
+            int myRow = nBase + int(lane);
+            bool rowValid = myRow < N;
+            int sbRowBase = rowValid ? myRow * numGroups : 0;
+            bool mRowValid = int(lane) < M;
+            int sxRowBase = mRowValid ? int(lane) * numGroups : 0;
+
+            if (fast2x8 && (numGroups & 3) == 0) {
+                for (int g = 0; g < numGroups; g += 4) {
+                    half4 s4 = rowValid ? *(device const half4*)(S_ptr + sbRowBase + g) : half4(0);
+                    half4 b4 = rowValid ? *(device const half4*)(B_ptr + sbRowBase + g) : half4(0);
+                    float4 sx4 = mRowValid ? *(device const float4*)(sumX_ptr + sxRowBase + g) : float4(0);
+                    uint sb0 = as_type<uint>(half2(s4.x, b4.x));
+                    uint sb1 = as_type<uint>(half2(s4.y, b4.y));
+                    uint sb2 = as_type<uint>(half2(s4.z, b4.z));
+                    uint sb3 = as_type<uint>(half2(s4.w, b4.w));
+                    NAX_GROUP_FAST2X8((g + 0) << 6, sb0, sx4.x);
+                    NAX_GROUP_FAST2X8((g + 1) << 6, sb1, sx4.y);
+                    NAX_GROUP_FAST2X8((g + 2) << 6, sb2, sx4.z);
+                    NAX_GROUP_FAST2X8((g + 3) << 6, sb3, sx4.w);
+                }
+            } else {
+                for (int g = 0; g < numGroups; g++) {
+                    uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
+                    float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
+                    int kOff = g << 6;
+                    auto mA = A.slice(kOff, 0);
+                    auto mW = W.slice(kOff, nBase);
+                    op.run(mA, mW, tmp);
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                        half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
+                        float sx = simd_shuffle(mySX, mLoc[i]);
+                        acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
+                    }
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (valid[i]) myOut[int(mLoc[i]) * 32 + int(nLoc[i])] = half(acc[i]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        int nG = nBase + int(lane);
+        bool validCol = (nG < N);
+        for (int m = 0; m < M; m++) {
+            float v = validCol ? float(myOut[m * 32 + int(lane)]) : -1e30f;
+            uint idx = validCol ? uint(nG) : 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint off = 16; off > 0; off >>= 1) {
+                float ov = simd_shuffle_down(v, off);
+                uint oi = simd_shuffle_down(idx, off);
+                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+            }
+            if (lane == 0) {
+                sgV[m * 4 + int(sgId)] = v;
+                sgI[m * 4 + int(sgId)] = idx;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgId == 0 && int(lane) < M) {
+            int m = int(lane);
+            float bv = sgV[m * 4];
+            uint bi = sgI[m * 4];
+            #pragma unroll
+            for (int s = 1; s < 4; s++) {
+                float ov = sgV[m * 4 + s];
+                uint oi = sgI[m * 4 + s];
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            partVal[uint(m) * numParts + tgId] = bv;
+            partIdx[uint(m) * numParts + tgId] = bi;
+        }
+    }
+
+    // Split-K4 M=9..16 NAX kernel (for tiny N < 512): relaxed=false, packed half2 1-shuffle!
+    template<typename QFmt>
+    inline void nax_hwq_splitk4_impl(
+        device half* X_ptr, device uchar* W_ptr, device half* S_ptr, device half* B_ptr,
+        device const float* sumX_ptr, device half* Y_ptr, uint3 d,
+        uint tgId, uint sgId, uint lane, threadgroup float* red
+    ) {
+        int M = int(d.x), N = int(d.y), K = int(d.z);
+        int nBase = int(tgId) * 32;
+        if (nBase >= N) return;
+        int numGroups = K >> 6;
+        int gStart = (int(sgId) * numGroups) >> 2;
+        int gEnd   = ((int(sgId) + 1) * numGroups) >> 2;
+
+        auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ptr, dextents<int32_t, 2>(K, M));
+        auto W = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W_ptr, dextents<int32_t, 2>(K, N));
+        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroup> op;
+        auto mA0 = A.slice(0, 0);
+        auto mW0 = W.slice(0, nBase);
+        auto acc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA0)>, remove_addrspace_t<decltype(mW0)>, float>();
+        auto tmp = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(mA0)>, remove_addrspace_t<decltype(mW0)>, float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+        ushort nLoc[16], mLoc[16];
+        bool valid[16];
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto idx = acc.get_multidimensional_index(i);
+                nLoc[i] = ushort(idx[0]);
+                mLoc[i] = ushort(idx[1]);
+                valid[i] = (nBase + int(idx[0]) < N) && (int(idx[1]) < M);
+            } else { nLoc[i] = 0; mLoc[i] = 0; valid[i] = false; }
+        }
+
+        bool fast2x8 = (acc.get_capacity() == 16) &&
+            (mLoc[0] == mLoc[1] && mLoc[0] == mLoc[2] && mLoc[0] == mLoc[3] &&
+             mLoc[4] == mLoc[5] && mLoc[4] == mLoc[6] && mLoc[4] == mLoc[7] &&
+             mLoc[0] == mLoc[8] && mLoc[0] == mLoc[9] && mLoc[0] == mLoc[10] && mLoc[0] == mLoc[11] &&
+             mLoc[4] == mLoc[12] && mLoc[4] == mLoc[13] && mLoc[4] == mLoc[14] && mLoc[4] == mLoc[15] &&
+             nLoc[0] == nLoc[4] && nLoc[1] == nLoc[5] && nLoc[2] == nLoc[6] && nLoc[3] == nLoc[7] &&
+             nLoc[8] == nLoc[12] && nLoc[9] == nLoc[13] && nLoc[10] == nLoc[14] && nLoc[11] == nLoc[15]);
+
+        int myRow = nBase + int(lane);
+        bool rowValid = myRow < N;
+        int sbRowBase = rowValid ? myRow * numGroups : 0;
+        bool mRowValid = int(lane) < M;
+        int sxRowBase = mRowValid ? int(lane) * numGroups : 0;
+
+        if (fast2x8) {
+            int g = gStart;
+            if ((numGroups & 3) == 0 && (gStart & 3) == 0) {
+                for (; g + 3 < gEnd; g += 4) {
+                    half4 s4 = rowValid ? *(device const half4*)(S_ptr + sbRowBase + g) : half4(0);
+                    half4 b4 = rowValid ? *(device const half4*)(B_ptr + sbRowBase + g) : half4(0);
+                    float4 sx4 = mRowValid ? *(device const float4*)(sumX_ptr + sxRowBase + g) : float4(0);
+                    uint sb0 = as_type<uint>(half2(s4.x, b4.x));
+                    uint sb1 = as_type<uint>(half2(s4.y, b4.y));
+                    uint sb2 = as_type<uint>(half2(s4.z, b4.z));
+                    uint sb3 = as_type<uint>(half2(s4.w, b4.w));
+                    NAX_GROUP_FAST2X8((g + 0) << 6, sb0, sx4.x);
+                    NAX_GROUP_FAST2X8((g + 1) << 6, sb1, sx4.y);
+                    NAX_GROUP_FAST2X8((g + 2) << 6, sb2, sx4.z);
+                    NAX_GROUP_FAST2X8((g + 3) << 6, sb3, sx4.w);
+                }
+            }
+            for (; g < gEnd; g++) {
+                uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
+                float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
+                NAX_GROUP_FAST2X8(g << 6, mySB, mySX);
+            }
+        } else {
+            for (int g = gStart; g < gEnd; g++) {
+                uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
+                float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
+                int kOff = g << 6;
+                auto mA = A.slice(kOff, 0);
+                auto mW = W.slice(kOff, nBase);
+                op.run(mA, mW, tmp);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
+                    float sx = simd_shuffle(mySX, mLoc[i]);
+                    acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
                 }
             }
         }
@@ -2501,7 +3566,6 @@ public final class QuantizedMetalOps: @unchecked Sendable {
             if (valid[i]) red[int(sgId) * 512 + int(mLoc[i]) * 32 + int(nLoc[i])] = acc[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Parallel 4-simdgroup reduction (128 elems/sg = 4 elems/lane!)
         int elemBase = int(sgId) * 128 + int(lane);
         #pragma unroll
         for (int k = 0; k < 4; k++) {
@@ -2515,7 +3579,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         }
     }
 
-    // Split-K4 M=2..8 NAX kernel: matmul2d_descriptor(8, 32, 64), 4 KB TG mem, 2x fewer FMAs & shuffles!
+    // Split-K4 M=2..8 NAX kernel: relaxed=false
     template<typename QFmt>
     inline void nax_hwq_m8_splitk4_impl(
         device half* X_ptr, device uchar* W_ptr, device half* S_ptr, device half* B_ptr,
@@ -2531,7 +3595,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
 
         auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ptr, dextents<int32_t, 2>(K, M));
         auto W = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W_ptr, dextents<int32_t, 2>(K, N));
-        constexpr auto desc = matmul2d_descriptor(8, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply);
+        constexpr auto desc = matmul2d_descriptor(8, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
         auto mA0 = A.slice(0, 0);
         auto mW0 = W.slice(0, nBase);
@@ -2559,8 +3623,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         int sxRowBase = mRowValid ? int(lane) * numGroups : 0;
 
         for (int g = gStart; g < gEnd; g++) {
-            float myS = rowValid ? float(S_ptr[sbRowBase + g]) : 0.0f;
-            float myB = rowValid ? float(B_ptr[sbRowBase + g]) : 0.0f;
+            uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
             float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
             int kOff = g << 6;
             auto mA = A.slice(kOff, 0);
@@ -2568,10 +3631,9 @@ public final class QuantizedMetalOps: @unchecked Sendable {
             op.run(mA, mW, tmp);
             #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-                float sc = simd_shuffle(myS, nLoc[i]);
-                float bi = simd_shuffle(myB, nLoc[i]);
+                half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
                 float sx = simd_shuffle(mySX, mLoc[i]);
-                acc[i] = fma(tmp[i], sc, fma(bi, sx, acc[i]));
+                acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
             }
         }
 
@@ -2593,7 +3655,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         }
     }
 
-    // Split-K8 NAX kernel for large-K matrices (e.g. W2 K=19968) with parallel 8-sg reduction & branchless fast2x8!
+    // Split-K8 NAX kernel (kept for public compatibility, upgraded with relaxed=false + 4-group unroll + packed half2!)
     template<typename QFmt>
     inline void nax_hwq_splitk8_impl(
         device half* X_ptr, device uchar* W_ptr, device half* S_ptr, device half* B_ptr,
@@ -2609,7 +3671,7 @@ public final class QuantizedMetalOps: @unchecked Sendable {
 
         auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X_ptr, dextents<int32_t, 2>(K, M));
         auto W = tensor<device QFmt, dextents<int32_t, 2>, tensor_inline>(W_ptr, dextents<int32_t, 2>(K, N));
-        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, true, matmul2d_descriptor::mode::multiply);
+        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroup> op;
         auto mA0 = A.slice(0, 0);
         auto mW0 = W.slice(0, nBase);
@@ -2645,35 +3707,30 @@ public final class QuantizedMetalOps: @unchecked Sendable {
         int sxRowBase = mRowValid ? int(lane) * numGroups : 0;
 
         if (fast2x8) {
-            for (int g = gStart; g < gEnd; g++) {
-                float myS = rowValid ? float(S_ptr[sbRowBase + g]) : 0.0f;
-                float myB = rowValid ? float(B_ptr[sbRowBase + g]) : 0.0f;
+            int g = gStart;
+            if ((numGroups & 3) == 0 && (gStart & 3) == 0) {
+                for (; g + 3 < gEnd; g += 4) {
+                    half4 s4 = rowValid ? *(device const half4*)(S_ptr + sbRowBase + g) : half4(0);
+                    half4 b4 = rowValid ? *(device const half4*)(B_ptr + sbRowBase + g) : half4(0);
+                    float4 sx4 = mRowValid ? *(device const float4*)(sumX_ptr + sxRowBase + g) : float4(0);
+                    uint sb0 = as_type<uint>(half2(s4.x, b4.x));
+                    uint sb1 = as_type<uint>(half2(s4.y, b4.y));
+                    uint sb2 = as_type<uint>(half2(s4.z, b4.z));
+                    uint sb3 = as_type<uint>(half2(s4.w, b4.w));
+                    NAX_GROUP_FAST2X8((g + 0) << 6, sb0, sx4.x);
+                    NAX_GROUP_FAST2X8((g + 1) << 6, sb1, sx4.y);
+                    NAX_GROUP_FAST2X8((g + 2) << 6, sb2, sx4.z);
+                    NAX_GROUP_FAST2X8((g + 3) << 6, sb3, sx4.w);
+                }
+            }
+            for (; g < gEnd; g++) {
+                uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
                 float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
-                int kOff = g << 6;
-                auto mA = A.slice(kOff, 0);
-                auto mW = W.slice(kOff, nBase);
-                op.run(mA, mW, tmp);
-                float sx0 = simd_shuffle(mySX, mLoc[0]);
-                float sx1 = simd_shuffle(mySX, mLoc[4]);
-                #pragma clang loop unroll(full)
-                for (uint16_t j = 0; j < 4; ++j) {
-                    float sc = simd_shuffle(myS, nLoc[j]);
-                    float bi = simd_shuffle(myB, nLoc[j]);
-                    acc[j]     = fma(tmp[j],     sc, fma(bi, sx0, acc[j]));
-                    acc[j + 4] = fma(tmp[j + 4], sc, fma(bi, sx1, acc[j + 4]));
-                }
-                #pragma clang loop unroll(full)
-                for (uint16_t j = 8; j < 12; ++j) {
-                    float sc = simd_shuffle(myS, nLoc[j]);
-                    float bi = simd_shuffle(myB, nLoc[j]);
-                    acc[j]     = fma(tmp[j],     sc, fma(bi, sx0, acc[j]));
-                    acc[j + 4] = fma(tmp[j + 4], sc, fma(bi, sx1, acc[j + 4]));
-                }
+                NAX_GROUP_FAST2X8(g << 6, mySB, mySX);
             }
         } else {
             for (int g = gStart; g < gEnd; g++) {
-                float myS = rowValid ? float(S_ptr[sbRowBase + g]) : 0.0f;
-                float myB = rowValid ? float(B_ptr[sbRowBase + g]) : 0.0f;
+                uint mySB = rowValid ? as_type<uint>(half2(S_ptr[sbRowBase + g], B_ptr[sbRowBase + g])) : 0u;
                 float mySX = mRowValid ? sumX_ptr[sxRowBase + g] : 0.0f;
                 int kOff = g << 6;
                 auto mA = A.slice(kOff, 0);
@@ -2681,10 +3738,9 @@ public final class QuantizedMetalOps: @unchecked Sendable {
                 op.run(mA, mW, tmp);
                 #pragma clang loop unroll(full)
                 for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-                    float sc = simd_shuffle(myS, nLoc[i]);
-                    float bi = simd_shuffle(myB, nLoc[i]);
+                    half2 sb = as_type<half2>(simd_shuffle(mySB, nLoc[i]));
                     float sx = simd_shuffle(mySX, mLoc[i]);
-                    acc[i] = fma(tmp[i], sc, fma(bi, sx, acc[i]));
+                    acc[i] = fma(tmp[i], float(sb.x), fma(float(sb.y), sx, acc[i]));
                 }
             }
         }
@@ -2694,7 +3750,6 @@ public final class QuantizedMetalOps: @unchecked Sendable {
             if (valid[i]) red[int(sgId) * 512 + int(mLoc[i]) * 32 + int(nLoc[i])] = acc[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Parallel 8-simdgroup reduction (64 elems/sg = 2 elems/lane!)
         int elemBase = int(sgId) * 64 + int(lane);
         #pragma unroll
         for (int k = 0; k < 2; k++) {
@@ -2708,6 +3763,110 @@ public final class QuantizedMetalOps: @unchecked Sendable {
                 Y_ptr[m * N + rG] = half(sum);
             }
         }
+    }
+
+    kernel void nax_hwq2_npar2(
+        device half* X_ptr [[buffer(0)]], device uchar* W_ptr [[buffer(1)]], device half* S_ptr [[buffer(2)]], device half* B_ptr [[buffer(3)]],
+        device const float* sumX_ptr [[buffer(4)]], device half* Y_ptr [[buffer(5)]], constant uint3& d [[buffer(6)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        nax_hwq_npar_impl<uint2b_format, 2>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, Y_ptr, d, tgId, sgId, lane);
+    }
+
+    kernel void nax_hwq4_npar2(
+        device half* X_ptr [[buffer(0)]], device uchar* W_ptr [[buffer(1)]], device half* S_ptr [[buffer(2)]], device half* B_ptr [[buffer(3)]],
+        device const float* sumX_ptr [[buffer(4)]], device half* Y_ptr [[buffer(5)]], constant uint3& d [[buffer(6)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        nax_hwq_npar_impl<uint4b_format, 2>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, Y_ptr, d, tgId, sgId, lane);
+    }
+
+    kernel void nax_hwq2_npar4(
+        device half* X_ptr [[buffer(0)]], device uchar* W_ptr [[buffer(1)]], device half* S_ptr [[buffer(2)]], device half* B_ptr [[buffer(3)]],
+        device const float* sumX_ptr [[buffer(4)]], device half* Y_ptr [[buffer(5)]], constant uint3& d [[buffer(6)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        nax_hwq_npar_impl<uint2b_format, 4>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, Y_ptr, d, tgId, sgId, lane);
+    }
+
+    kernel void nax_hwq4_npar4(
+        device half* X_ptr [[buffer(0)]], device uchar* W_ptr [[buffer(1)]], device half* S_ptr [[buffer(2)]], device half* B_ptr [[buffer(3)]],
+        device const float* sumX_ptr [[buffer(4)]], device half* Y_ptr [[buffer(5)]], constant uint3& d [[buffer(6)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        nax_hwq_npar_impl<uint4b_format, 4>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, Y_ptr, d, tgId, sgId, lane);
+    }
+
+    kernel void nax_hwq2_gate_up_swiglu_sumx(
+        device half* X_ptr [[buffer(0)]],
+        device uchar* W1_ptr [[buffer(1)]], device half* S1_ptr [[buffer(2)]], device half* B1_ptr [[buffer(3)]],
+        device uchar* W3_ptr [[buffer(4)]], device half* S3_ptr [[buffer(5)]], device half* B3_ptr [[buffer(6)]],
+        device const float* sumXIn [[buffer(7)]], device float* sumXOut [[buffer(8)]], device half* Y_ptr [[buffer(9)]],
+        constant uint4& d [[buffer(10)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        threadgroup float sH1[2 * 16 * 32];
+        nax_hwq_gate_up_swiglu_sumx_impl<uint2b_format>(X_ptr, W1_ptr, S1_ptr, B1_ptr, W3_ptr, S3_ptr, B3_ptr, sumXIn, sumXOut, Y_ptr, d, tgId, sgId, lane, sH1);
+    }
+
+    kernel void nax_hwq4_gate_up_swiglu_sumx(
+        device half* X_ptr [[buffer(0)]],
+        device uchar* W1_ptr [[buffer(1)]], device half* S1_ptr [[buffer(2)]], device half* B1_ptr [[buffer(3)]],
+        device uchar* W3_ptr [[buffer(4)]], device half* S3_ptr [[buffer(5)]], device half* B3_ptr [[buffer(6)]],
+        device const float* sumXIn [[buffer(7)]], device float* sumXOut [[buffer(8)]], device half* Y_ptr [[buffer(9)]],
+        constant uint4& d [[buffer(10)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        threadgroup float sH1[2 * 16 * 32];
+        nax_hwq_gate_up_swiglu_sumx_impl<uint4b_format>(X_ptr, W1_ptr, S1_ptr, B1_ptr, W3_ptr, S3_ptr, B3_ptr, sumXIn, sumXOut, Y_ptr, d, tgId, sgId, lane, sH1);
+    }
+
+    kernel void nax_hwq2_fused_qgatekv(
+        device half* X_ptr [[buffer(0)]], device const float* sumX_ptr [[buffer(1)]],
+        device uchar* Wq [[buffer(2)]], device half* Sq [[buffer(3)]], device half* Bq [[buffer(4)]], device half* Yq [[buffer(5)]],
+        device uchar* Wg [[buffer(6)]], device half* Sg [[buffer(7)]], device half* Bg [[buffer(8)]], device half* Yg [[buffer(9)]],
+        device uchar* Wk [[buffer(10)]], device half* Sk [[buffer(11)]], device half* Bk [[buffer(12)]], device half* Yk [[buffer(13)]],
+        device uchar* Wv [[buffer(14)]], device half* Sv [[buffer(15)]], device half* Bv [[buffer(16)]], device half* Yv [[buffer(17)]],
+        constant FusedQKVDims& p [[buffer(18)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        nax_hwq_fused_qgatekv_impl<uint2b_format>(X_ptr, sumX_ptr, Wq, Sq, Bq, Yq, Wg, Sg, Bg, Yg, Wk, Sk, Bk, Yk, Wv, Sv, Bv, Yv, p, tgId, sgId, lane);
+    }
+
+    kernel void nax_hwq4_fused_qgatekv(
+        device half* X_ptr [[buffer(0)]], device const float* sumX_ptr [[buffer(1)]],
+        device uchar* Wq [[buffer(2)]], device half* Sq [[buffer(3)]], device half* Bq [[buffer(4)]], device half* Yq [[buffer(5)]],
+        device uchar* Wg [[buffer(6)]], device half* Sg [[buffer(7)]], device half* Bg [[buffer(8)]], device half* Yg [[buffer(9)]],
+        device uchar* Wk [[buffer(10)]], device half* Sk [[buffer(11)]], device half* Bk [[buffer(12)]], device half* Yk [[buffer(13)]],
+        device uchar* Wv [[buffer(14)]], device half* Sv [[buffer(15)]], device half* Bv [[buffer(16)]], device half* Yv [[buffer(17)]],
+        constant FusedQKVDims& p [[buffer(18)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        nax_hwq_fused_qgatekv_impl<uint4b_format>(X_ptr, sumX_ptr, Wq, Sq, Bq, Yq, Wg, Sg, Bg, Yg, Wk, Sk, Bk, Yk, Wv, Sv, Bv, Yv, p, tgId, sgId, lane);
+    }
+
+    kernel void nax_hwq2_npar4_argmax(
+        device half* X_ptr [[buffer(0)]], device uchar* W_ptr [[buffer(1)]], device half* S_ptr [[buffer(2)]], device half* B_ptr [[buffer(3)]],
+        device const float* sumX_ptr [[buffer(4)]], device float* partVal [[buffer(5)]], device uint* partIdx [[buffer(6)]],
+        constant uint3& d [[buffer(7)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        threadgroup half sOut[4 * 16 * 32];
+        threadgroup float sgV[16 * 4];
+        threadgroup uint sgI[16 * 4];
+        nax_hwq_npar4_argmax_impl<uint2b_format>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, partVal, partIdx, d, tgId, sgId, lane, sOut, sgV, sgI);
+    }
+
+    kernel void nax_hwq4_npar4_argmax(
+        device half* X_ptr [[buffer(0)]], device uchar* W_ptr [[buffer(1)]], device half* S_ptr [[buffer(2)]], device half* B_ptr [[buffer(3)]],
+        device const float* sumX_ptr [[buffer(4)]], device float* partVal [[buffer(5)]], device uint* partIdx [[buffer(6)]],
+        constant uint3& d [[buffer(7)]],
+        uint tgId [[threadgroup_position_in_grid]], uint sgId [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+    ) {
+        threadgroup half sOut[4 * 16 * 32];
+        threadgroup float sgV[16 * 4];
+        threadgroup uint sgI[16 * 4];
+        nax_hwq_npar4_argmax_impl<uint4b_format>(X_ptr, W_ptr, S_ptr, B_ptr, sumX_ptr, partVal, partIdx, d, tgId, sgId, lane, sOut, sgV, sgI);
     }
 
     kernel void nax_hwq2_splitk4(

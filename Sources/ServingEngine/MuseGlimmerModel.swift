@@ -351,13 +351,13 @@ public final class MuseGlimmerModel: @unchecked Sendable {
             for l in 0..<config.numLayers {
                 let lb = layers[l]
 
-                // Q, (optional Gate), K, V projections (sumX already computed by fused RMSNorm!)
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wq, y: bufQ, m: m, sumXPrecomputed: true)
-                if let wg = lb.wGate {
-                    ops.encodeLinear(encoder: enc, x: bufXN, w: wg, y: bufGate, m: m, sumXPrecomputed: true)
-                }
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wk, y: bufK, m: m, sumXPrecomputed: true)
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wv, y: bufV, m: m, sumXPrecomputed: true)
+                // Fused single-dispatch Q + (optional Gate) + K + V projection (eliminates 156 dispatches & wk/wv wave tail!)
+                ops.encodeFusedQGateKV(
+                    encoder: enc, x: bufXN,
+                    wq: lb.wq, wGate: lb.wGate, wk: lb.wk, wv: lb.wv,
+                    qOut: bufQ, gateOut: bufGate, kOut: bufK, vOut: bufV,
+                    m: m, sumXPrecomputed: true
+                )
 
                 // Fused Local-Only RoPE (theta=500,000) + Ring-Buffer KV-Cache Write (3 dispatches -> 1!)
                 ops.encodeFusedRoPEKVWrite(
@@ -409,9 +409,11 @@ public final class MuseGlimmerModel: @unchecked Sendable {
                 }
             }
 
-            // 3. LM Head (final RMSNorm & sumX already computed!) + 2-Stage GPU Parallel Argmax
-            ops.encodeLinear(encoder: enc, x: bufXN, w: lmHead, y: bufLogits, m: m, sumXPrecomputed: true)
-            ops.encodeArgmaxRows(encoder: enc, logits: bufLogits, outTokens: bufArgmaxOut, m: m, vocabSize: v)
+            // 3. Fused LM Head + Block-Argmax (eliminates 13 MB bufLogits write+read on M=16 V=202K!)
+            ops.encodeLinearArgmax(
+                encoder: enc, x: bufXN, w: lmHead, logitsScratch: bufLogits,
+                outTokens: bufArgmaxOut, m: m, sumXPrecomputed: true
+            )
 
             enc.endEncoding()
             cb.commit()
