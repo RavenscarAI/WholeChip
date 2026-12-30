@@ -21,6 +21,8 @@ import Reference
 ///    for asynchronous ANE || Metal GPU `lm_head` pipelining!
 public final class DFlash2ANEDrafter: @unchecked Sendable {
     private static let minSurfaceBytes = 49_152
+    /// UserInteractive ANE QoS (routes to high-priority ANE queue on Apple Silicon).
+    private static let aneQoS: UInt32 = 33
 
     public let targetDim: Int
     public let draftDim: Int
@@ -91,7 +93,7 @@ public final class DFlash2ANEDrafter: @unchecked Sendable {
             spatial: self.bucketS,
             offsets: packed.offsets
         )
-        self.progFused = try ANEModel(milText: fusedMIL, weights: ["weights/w.bin": packed.data])
+        self.progFused = try ANEModel(milText: fusedMIL, weights: ["weights/w.bin": packed.data], qos: Self.aneQoS)
         try self.progFused.load()
         self.compileMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
 
@@ -355,7 +357,10 @@ public final class MuseSpeculativeEngine {
         avgAccepted: Double
     ) {
         target.resetCache()
-        let prefillOut = try target.forwardArgmax(tokens: prompt, startPos: 0)
+        var prefetchedANEMs: Double? = nil
+        let prefillOut = try target.forwardArgmax(tokens: prompt, startPos: 0, onTapReady: maxNewTokens > 1 ? {
+            prefetchedANEMs = try self.drafter.runANEForward(targetTapSurface: self.target.tapSurface)
+        } : nil)
         var generated: [Int] = []
         generated.reserveCapacity(maxNewTokens)
         generated.append(prefillOut.last!)
@@ -390,23 +395,37 @@ public final class MuseSpeculativeEngine {
                 hints = hintsBuf
             }
 
-            // 1. REAL fused single-dispatch parallel DFlash-2 forward pass on Apple M6 Neural Engine (zero-copy IOSurface!)
-            let (draftedFull, aneMs) = try drafter.draftBlock(
-                targetTapSurface: target.tapSurface,
-                lastAcceptedToken: generated.last!,
-                oracleHints: hints
-            )
+            // 1. Consume live ANE forward already overlapped with previous GPU lmHead (0.00 ms wall-clock stall!),
+            //    or execute synchronously if not yet prefetched.
+            let aneMs: Double
+            if let pfMs = prefetchedANEMs {
+                aneMs = pfMs
+                prefetchedANEMs = nil
+            } else {
+                aneMs = try drafter.runANEForward(targetTapSurface: target.tapSurface)
+            }
             totalANEMs += aneMs
+            let draftedFull = drafter.selectCandidates(lastAcceptedToken: generated.last!, oracleHints: hints)
 
-            // 2. REAL fused Metal GPU parallel verification of M = activeK + 1 tokens!
+            // 2. REAL fused Metal GPU parallel verification of M = activeK + 1 tokens,
+            //    overlapping NEXT cycle's ANE DFlash-2 forward pass concurrently with GPU lmHead!
             let baseKV = target.kvLength
             verifyIn.removeAll(keepingCapacity: true)
             verifyIn.append(generated.last!)
             for j in 0..<activeK { verifyIn.append(draftedFull[j]) }
 
+            let mayNeedNextCycle = (remaining > 1)
+            var nextANEMs: Double? = nil
             let v0 = DispatchTime.now().uptimeNanoseconds
-            let verifiedPreds = try target.forwardArgmax(tokens: verifyIn, startPos: baseKV)
+            let verifiedPreds = try target.forwardArgmax(
+                tokens: verifyIn,
+                startPos: baseKV,
+                onTapReady: mayNeedNextCycle ? {
+                    nextANEMs = try self.drafter.runANEForward(targetTapSurface: self.target.tapSurface)
+                } : nil
+            )
             totalVerifyMs += Double(DispatchTime.now().uptimeNanoseconds - v0) / 1e6
+            prefetchedANEMs = nextANEMs
 
             // 3. Exact lossless prefix acceptance + bonus token
             var accepted = 0

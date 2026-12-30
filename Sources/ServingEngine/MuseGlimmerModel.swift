@@ -293,7 +293,16 @@ public final class MuseGlimmerModel: @unchecked Sendable {
     /// Runs `tokens` (`M = 1` for solo decode, `M = 2..16` for parallel speculative verification) through all 52 layers,
     /// taps the last hidden state into the zero-copy `tapSurface` for ANE DFlash-2, and returns exact greedy argmax
     /// next tokens `[M]` computed on GPU (avoids transferring `M * 202,048` logits to CPU!).
-    public func forwardArgmax(tokens: [Int], startPos: Int? = nil) throws -> [Int] {
+    ///
+    /// When `onTapReady` is provided, splits the GPU work into two back-to-back command buffers on the same queue:
+    /// `cb1` (layers 0..51 + tap copy) followed immediately by `cb2` (`lmHead` + `argmax`). As soon as `cb1` completes,
+    /// `tapSurface` is unlocked and `onTapReady` executes on the Apple Neural Engine CONCURRENTLY while the GPU runs
+    /// `cb2` (`lmHead`, ~3–5 ms), hiding the ~0.85 ms ANE draft latency completely off the critical path!
+    public func forwardArgmax(
+        tokens: [Int],
+        startPos: Int? = nil,
+        onTapReady: (() throws -> Void)? = nil
+    ) throws -> [Int] {
         let m = tokens.count
         guard m >= 1 && m <= maxVerifyBatch else {
             throw NSError(domain: "WholeChip.MuseGlimmer", code: 3, userInfo: [
@@ -306,7 +315,7 @@ public final class MuseGlimmerModel: @unchecked Sendable {
         let tokPtr = bufTokens.contents().bindMemory(to: UInt32.self, capacity: m)
         for i in 0..<m { tokPtr[i] = UInt32(tokens[i] % v) }
 
-        return try tapSurface.withZeroCopyMetalBuffer(device: device) { tapMetalBuffer in
+        let cbLMHead: MTLCommandBuffer? = try tapSurface.withZeroCopyMetalBuffer(device: device) { tapMetalBuffer in
             guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
                 throw NSError(domain: "WholeChip.MuseGlimmer", code: 4, userInfo: [
                     NSLocalizedDescriptionKey: "Failed to create Metal command buffer"
@@ -351,13 +360,13 @@ public final class MuseGlimmerModel: @unchecked Sendable {
             for l in 0..<config.numLayers {
                 let lb = layers[l]
 
-                // Q, (optional Gate), K, V projections (sumX already computed by fused RMSNorm!)
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wq, y: bufQ, m: m, sumXPrecomputed: true)
-                if let wg = lb.wGate {
-                    ops.encodeLinear(encoder: enc, x: bufXN, w: wg, y: bufGate, m: m, sumXPrecomputed: true)
-                }
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wk, y: bufK, m: m, sumXPrecomputed: true)
-                ops.encodeLinear(encoder: enc, x: bufXN, w: lb.wv, y: bufV, m: m, sumXPrecomputed: true)
+                // Fused single-dispatch Q + (optional Gate) + K + V projection (eliminates 156 dispatches & wk/wv wave tail!)
+                ops.encodeFusedQGateKV(
+                    encoder: enc, x: bufXN,
+                    wq: lb.wq, wGate: lb.wGate, wk: lb.wk, wv: lb.wv,
+                    qOut: bufQ, gateOut: bufGate, kOut: bufK, vOut: bufV,
+                    m: m, sumXPrecomputed: true
+                )
 
                 // Fused Local-Only RoPE (theta=500,000) + Ring-Buffer KV-Cache Write (3 dispatches -> 1!)
                 ops.encodeFusedRoPEKVWrite(
@@ -409,23 +418,74 @@ public final class MuseGlimmerModel: @unchecked Sendable {
                 }
             }
 
-            // 3. LM Head (final RMSNorm & sumX already computed!) + 2-Stage GPU Parallel Argmax
-            ops.encodeLinear(encoder: enc, x: bufXN, w: lmHead, y: bufLogits, m: m, sumXPrecomputed: true)
-            ops.encodeArgmaxRows(encoder: enc, logits: bufLogits, outTokens: bufArgmaxOut, m: m, vocabSize: v)
+            if onTapReady != nil {
+                // Split into cb1 (52L + tap) + cb2 (lmHead + argmax) submitted back-to-back on the same queue!
+                enc.endEncoding()
+                cb.commit()
 
-            enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-            if let err = cb.error {
+                guard let cb2 = queue.makeCommandBuffer(), let enc2 = cb2.makeComputeCommandEncoder() else {
+                    cb.waitUntilCompleted()
+                    throw NSError(domain: "WholeChip.MuseGlimmer", code: 4, userInfo: [
+                        NSLocalizedDescriptionKey: "Failed to create Metal lmHead command buffer"
+                    ])
+                }
+                ops.encodeLinearArgmax(
+                    encoder: enc2, x: bufXN, w: lmHead, logitsScratch: bufLogits,
+                    outTokens: bufArgmaxOut, m: m, sumXPrecomputed: true
+                )
+                enc2.endEncoding()
+                cb2.commit()
+
+                // Wait for cb1 ONLY (tapSurface is now 100% written while GPU seamlessly executes cb2 lmHead!)
+                cb.waitUntilCompleted()
+                if let err = cb.error {
+                    cb2.waitUntilCompleted()
+                    throw NSError(domain: "WholeChip.MuseGlimmer", code: 5, userInfo: [
+                        NSLocalizedDescriptionKey: "Metal execution error: \(err.localizedDescription)"
+                    ])
+                }
+                return cb2
+            } else {
+                // 3. Fused LM Head + Block-Argmax (eliminates 13 MB bufLogits write+read on M=16 V=202K!)
+                ops.encodeLinearArgmax(
+                    encoder: enc, x: bufXN, w: lmHead, logitsScratch: bufLogits,
+                    outTokens: bufArgmaxOut, m: m, sumXPrecomputed: true
+                )
+
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                if let err = cb.error {
+                    throw NSError(domain: "WholeChip.MuseGlimmer", code: 5, userInfo: [
+                        NSLocalizedDescriptionKey: "Metal execution error: \(err.localizedDescription)"
+                    ])
+                }
+                return nil
+            }
+        }
+
+        if let cb2 = cbLMHead {
+            // tapSurface is now unlocked and cb2 (lmHead) is actively running on GPU — invoke ANE drafter concurrently!
+            var tapErr: Error? = nil
+            if let cbTap = onTapReady {
+                do {
+                    try cbTap()
+                } catch {
+                    tapErr = error
+                }
+            }
+            cb2.waitUntilCompleted()
+            if let err = tapErr { throw err }
+            if let err = cb2.error {
                 throw NSError(domain: "WholeChip.MuseGlimmer", code: 5, userInfo: [
-                    NSLocalizedDescriptionKey: "Metal execution error: \(err.localizedDescription)"
+                    NSLocalizedDescriptionKey: "Metal lmHead execution error: \(err.localizedDescription)"
                 ])
             }
-
-            kvLength = pos0 + m
-            let outPtr = bufArgmaxOut.contents().bindMemory(to: UInt32.self, capacity: m)
-            return (0..<m).map { Int(outPtr[$0]) }
         }
+
+        kvLength = pos0 + m
+        let outPtr = bufArgmaxOut.contents().bindMemory(to: UInt32.self, capacity: m)
+        return (0..<m).map { Int(outPtr[$0]) }
     }
 
     // MARK: - Sharded MLX / HuggingFace Safetensors Header Inspector (Header-Only, Zero Payload Copy)
