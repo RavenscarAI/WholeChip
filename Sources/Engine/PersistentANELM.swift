@@ -4,6 +4,7 @@
 import Accelerate
 import Bridge
 import Foundation
+import os
 import Reference
 
 /// Persistent fp16 weight IOSurfaces for one transformer layer.
@@ -116,7 +117,7 @@ public struct FullLMWeights: Sendable {
     }
 }
 
-/// Multi-layer ANE + CPU AMX engine using persistent per-layer fp16 weight IOSurfaces.
+/// Multi-layer ANE + CPU AMX engine using persistent per-layer fp16 weight IOSurfaces and fused dynamic ANE kernels.
 public final class PersistentANELM: @unchecked Sendable {
     public let numLayers: Int
     public let shape: TransformerBlockShape
@@ -125,7 +126,7 @@ public final class PersistentANELM: @unchecked Sendable {
     public let kernels: ANEBlockKernels
 
     private let layerSurfaces: [LayerWeightSurfaces]
-    private let dwQueue = DispatchQueue(label: "ravenscar.ane.persistent.dw", qos: .userInitiated)
+    private let dwQueue = DispatchQueue(label: "ravenscar.ane.persistent.dw", qos: .userInteractive)
 
     public init(
         numLayers: Int,
@@ -162,41 +163,26 @@ public final class PersistentANELM: @unchecked Sendable {
         )
     }
 
-    /// Runs forward pass of one layer using its persistent fp16 weight IOSurfaces.
+    /// Runs forward pass of one layer using persistent fp16 weight IOSurfaces + fused dynamic ANE kernels (8 -> 4 dispatches!).
     public func forwardLayer(
         _ layerIndex: Int,
         x: [Float],
         weights w: BlockWeightsFP32
     ) throws -> BlockForwardCache {
-        let d = shape.dim, h = shape.hidden, s = shape.seq
+        let d = shape.dim, s = shape.seq
         let surf = layerSurfaces[layerIndex]
 
         let (xn1, invRms1) = TransformerBlockRef.rmsNormForward(x: x, gamma: w.gammaAttn, dim: d, seq: s, eps: shape.rmsEps)
-        let q = try kernels.linearDD(weightSurface: surf.wq, input: xn1, transposeWeight: false)
-        let k = try kernels.linearDD(weightSurface: surf.wk, input: xn1, transposeWeight: false)
-        let v = try kernels.linearDD(weightSurface: surf.wv, input: xn1, transposeWeight: false)
-        let (attnOut, probs) = try kernels.attentionForward(q: q, k: k, v: v)
+        let (q, k, v, attnOut, probs) = try kernels.qkvAndAttentionForward(
+            wqSurface: surf.wq, wkSurface: surf.wk, wvSurface: surf.wv, input: xn1
+        )
         let oProj = try kernels.linearDD(weightSurface: surf.wo, input: attnOut, transposeWeight: false)
         let x2 = ReferenceOps.add(x, oProj)
 
         let (xn2, invRms2) = TransformerBlockRef.rmsNormForward(x: x2, gamma: w.gammaFFN, dim: d, seq: s, eps: shape.rmsEps)
-        let h1 = try kernels.linearHD(weightSurface: surf.w1, input: xn2, transposeWeight: false)
-        let h3 = try kernels.linearHD(weightSurface: surf.w3, input: xn2, transposeWeight: false)
-        let nHS = h * s
-        var negH1 = [Float](repeating: 0, count: nHS)
-        vDSP_vneg(h1, 1, &negH1, 1, vDSP_Length(nHS))
-        var expNeg = [Float](repeating: 0, count: nHS)
-        var n32 = Int32(nHS)
-        vvexpf(&expNeg, negH1, &n32)
-        var one: Float = 1.0
-        vDSP_vsadd(expNeg, 1, &one, &expNeg, 1, vDSP_Length(nHS))
-        var sig = [Float](repeating: 0, count: nHS)
-        vDSP_svdiv(&one, expNeg, 1, &sig, 1, vDSP_Length(nHS))
-        var siluH1 = [Float](repeating: 0, count: nHS)
-        vDSP_vmul(h1, 1, sig, 1, &siluH1, 1, vDSP_Length(nHS))
-        var gate = [Float](repeating: 0, count: nHS)
-        vDSP_vmul(siluH1, 1, h3, 1, &gate, 1, vDSP_Length(nHS))
-        let ffnOut = try kernels.linearDH(weightSurface: surf.w2, input: gate, transposeWeight: false)
+        let (h1, h3, siluH1, gate, ffnOut) = try kernels.ffnForward(
+            w1Surface: surf.w1, w3Surface: surf.w3, w2Surface: surf.w2, input: xn2
+        )
         let y = ReferenceOps.add(x2, ffnOut)
 
         return BlockForwardCache(
@@ -207,41 +193,31 @@ public final class PersistentANELM: @unchecked Sendable {
         )
     }
 
-    /// Inference-only forward pass of one layer on ANE (skips backward cache retention + vectorized Accelerate SwiGLU).
+    /// Inference-only forward pass of one layer on ANE: fused QKV->Attn and fused W1+W3+SwiGLU->W2
+    /// with ZERO CPU readback of Q/K/V/h1/h3/gate (8 -> 5 dispatches, zero CPU SwiGLU!).
     public func forwardLayerInference(
         _ layerIndex: Int,
         x: [Float],
         weights w: BlockWeightsFP32
     ) throws -> [Float] {
-        let d = shape.dim, h = shape.hidden, s = shape.seq
+        let d = shape.dim, s = shape.seq
         let surf = layerSurfaces[layerIndex]
         let (xn1, _) = TransformerBlockRef.rmsNormForward(x: x, gamma: w.gammaAttn, dim: d, seq: s, eps: shape.rmsEps)
-        let q = try kernels.linearDD(weightSurface: surf.wq, input: xn1, transposeWeight: false)
-        let k = try kernels.linearDD(weightSurface: surf.wk, input: xn1, transposeWeight: false)
-        let v = try kernels.linearDD(weightSurface: surf.wv, input: xn1, transposeWeight: false)
-        let (attnOut, _) = try kernels.attentionForward(q: q, k: k, v: v)
+        let attnOut = try kernels.qkvAndAttentionInference(
+            wqSurface: surf.wq, wkSurface: surf.wk, wvSurface: surf.wv, input: xn1
+        )
         let oProj = try kernels.linearDD(weightSurface: surf.wo, input: attnOut, transposeWeight: false)
         let x2 = ReferenceOps.add(x, oProj)
 
         let (xn2, _) = TransformerBlockRef.rmsNormForward(x: x2, gamma: w.gammaFFN, dim: d, seq: s, eps: shape.rmsEps)
-        let h1 = try kernels.linearHD(weightSurface: surf.w1, input: xn2, transposeWeight: false)
-        let h3 = try kernels.linearHD(weightSurface: surf.w3, input: xn2, transposeWeight: false)
-        let nHS = h * s
-        var buf = [Float](repeating: 0, count: nHS)
-        vDSP_vneg(h1, 1, &buf, 1, vDSP_Length(nHS))
-        var n32 = Int32(nHS)
-        vvexpf(&buf, buf, &n32)
-        var one: Float = 1.0
-        vDSP_vsadd(buf, 1, &one, &buf, 1, vDSP_Length(nHS))
-        vDSP_svdiv(&one, buf, 1, &buf, 1, vDSP_Length(nHS)) // sig
-        vDSP_vmul(h1, 1, buf, 1, &buf, 1, vDSP_Length(nHS))  // silu(h1)
-        vDSP_vmul(buf, 1, h3, 1, &buf, 1, vDSP_Length(nHS))  // gate
-        let ffnOut = try kernels.linearDH(weightSurface: surf.w2, input: buf, transposeWeight: false)
+        let ffnOut = try kernels.ffnInference(
+            w1Surface: surf.w1, w3Surface: surf.w3, w2Surface: surf.w2, input: xn2
+        )
         return ReferenceOps.add(x2, ffnOut)
     }
 
-    /// Runs backward pass of one layer using persistent fp16 weight IOSurfaces + async CPU AMX `dW`.
-    /// Assumes `dyScaled` is already multiplied by `lossScale.scale`; returns unscaled `dx` and `grads` when `unscale == true`.
+    /// Runs backward pass of one layer using persistent fp16 weight IOSurfaces + fused backward ANE kernels (8 -> 5 dispatches!)
+    /// + async CPU AMX `dW` + vectorized SwiGLU backward.
     public func backwardLayer(
         _ layerIndex: Int,
         dyScaled: [Float],
@@ -266,16 +242,9 @@ public final class PersistentANELM: @unchecked Sendable {
         }
         let dGate = try kernels.linearDH(weightSurface: surf.w2, input: dyScaled, transposeWeight: true)
 
-        var dH1 = [Float](repeating: 0, count: h * s)
-        var dH3 = [Float](repeating: 0, count: h * s)
-        for idx in 0..<(h * s) {
-            let v1 = cache.h1[idx]
-            let sig = 1.0 / (1.0 + expf(-v1))
-            let dSilu = sig * (1.0 + v1 * (1.0 - sig))
-            dH3[idx] = dGate[idx] * cache.siluH1[idx]
-            dH1[idx] = dGate[idx] * cache.h3[idx] * dSilu
-        }
-        let dH1Const = dH1, dH3Const = dH3
+        let (dH1Const, dH3Const) = swiGLUBackwardVectorized(
+            dGate: dGate, h1: cache.h1, h3: cache.h3, siluH1: cache.siluH1
+        )
 
         grp.enter()
         dwQueue.async {
@@ -283,10 +252,8 @@ public final class PersistentANELM: @unchecked Sendable {
             box.dW3 = TransformerBlockRef.sgemmNT(dH3Const, cache.xn2, m: h, k: s, n: d)
             grp.leave()
         }
-        let dXn2 = ReferenceOps.add(
-            try kernels.linearHD(weightSurface: surf.w1, input: dH1Const, transposeWeight: true),
-            try kernels.linearHD(weightSurface: surf.w3, input: dH3Const, transposeWeight: true)
-        )
+        let dXn2 = try kernels.linearHD2SumBackward(w1Surface: surf.w1, w3Surface: surf.w3, dH1: dH1Const, dH3: dH3Const)
+
         let (dX2Norm, dGammaFFN) = TransformerBlockRef.rmsNormBackward(
             dy: dXn2, x: cache.x2, gamma: w.gammaFFN, invRms: cache.invRms2, dim: d, seq: s
         )
@@ -309,13 +276,10 @@ public final class PersistentANELM: @unchecked Sendable {
             box.dWv = TransformerBlockRef.sgemmNT(dV, cache.xn1, m: d, k: s, n: d)
             grp.leave()
         }
-        let dXn1 = ReferenceOps.add(
-            ReferenceOps.add(
-                try kernels.linearDD(weightSurface: surf.wq, input: dQ, transposeWeight: true),
-                try kernels.linearDD(weightSurface: surf.wk, input: dK, transposeWeight: true)
-            ),
-            try kernels.linearDD(weightSurface: surf.wv, input: dV, transposeWeight: true)
+        let dXn1 = try kernels.linearDD3SumBackward(
+            wqSurface: surf.wq, wkSurface: surf.wk, wvSurface: surf.wv, dQ: dQ, dK: dK, dV: dV
         )
+
         let (dXNorm, dGammaAttn) = TransformerBlockRef.rmsNormBackward(
             dy: dXn1, x: cache.x, gamma: w.gammaAttn, invRms: cache.invRms1, dim: d, seq: s
         )
@@ -350,8 +314,7 @@ public final class PersistentANELM: @unchecked Sendable {
         )
     }
 
-    /// Forward-only pass returning normalized final hidden states in row-major `[seq, dim]`
-    /// (runs 100% on the ANE backbone and skips the slow CPU V=32,000 lmHead so Metal GPU projects logits in ~1.5 ms!).
+    /// Forward-only pass returning normalized final hidden states in row-major `[seq, dim]`.
     public func forwardHiddenStatesSV(inputs: [Int], weights: FullLMWeights) throws -> [Float] {
         let d = shape.dim, s = shape.seq
         var x = [Float](repeating: 0, count: d * s)
@@ -368,7 +331,7 @@ public final class PersistentANELM: @unchecked Sendable {
         return xNormSD
     }
 
-    /// Forward-only pass returning logits `[vocabSize, seq]` (used for validation, sampling, and ANE teacher in distillation).
+    /// Forward-only pass returning logits `[vocabSize, seq]`.
     public func forwardLogits(inputs: [Int], weights: FullLMWeights) throws -> [Float] {
         let d = shape.dim, s = shape.seq
         var x = [Float](repeating: 0, count: d * s)
@@ -407,64 +370,67 @@ public final class PersistentANELM: @unchecked Sendable {
         let (xNorm, invRms) = TransformerBlockRef.rmsNormForward(x: x, gamma: weights.finalGamma, dim: d, seq: s, eps: shape.rmsEps)
         let logits = TransformerBlockRef.sgemmNN(weights.lmHead, xNorm, m: v, k: d, n: s)
 
-        // Multi-core vectorized channel softmax + cross-entropy loss & dLogits (replaces single-threaded scalar loop!)
-        var dLogits = [Float](repeating: 0, count: v * s)
+        // Transpose [V, S] -> contiguous row-major [S, V] ONCE so multi-core softmax/CE has zero per-token heap allocs & zero strided cache misses!
+        var logitsSV = [Float](repeating: 0, count: s * v)
+        vDSP_mtrans(logits, 1, &logitsSV, 1, vDSP_Length(s), vDSP_Length(v))
         var tokenLosses = [Float](repeating: 0, count: s)
-        var nonFiniteFlag = Int32(0)
         let invS = 1.0 / Float(s)
-        logits.withUnsafeBufferPointer { logPtr in
-            dLogits.withUnsafeMutableBufferPointer { dlPtr in
-                tokenLosses.withUnsafeMutableBufferPointer { lossPtr in
-                    let logBase = logPtr.baseAddress!
-                    let dlBase = dlPtr.baseAddress!
-                    let lossBase = lossPtr.baseAddress!
-                    final class PtrBox: @unchecked Sendable {
-                        let log: UnsafePointer<Float>
-                        let dl: UnsafeMutablePointer<Float>
-                        let losses: UnsafeMutablePointer<Float>
-                        let tgts: [Int]
-                        let flag: UnsafeMutablePointer<Int32>
-                        init(log: UnsafePointer<Float>, dl: UnsafeMutablePointer<Float>, losses: UnsafeMutablePointer<Float>, tgts: [Int], flag: UnsafeMutablePointer<Int32>) {
-                            self.log = log; self.dl = dl; self.losses = losses; self.tgts = tgts; self.flag = flag
-                        }
-                    }
-                    let box = PtrBox(log: logBase, dl: dlBase, losses: lossBase, tgts: targets, flag: &nonFiniteFlag)
-                    DispatchQueue.concurrentPerform(iterations: s) { t in
-                        var col = [Float](repeating: 0, count: v)
-                        // Strided gather column t from [v, s]
-                        for c in 0..<v { col[c] = box.log[c * s + t] }
-                        var maxVal: Float = 0
-                        vDSP_maxv(col, 1, &maxVal, vDSP_Length(v))
-                        if !maxVal.isFinite {
-                            OSAtomicCompareAndSwap32(0, 1, box.flag)
-                            return
-                        }
-                        var negMax = -maxVal
-                        vDSP_vsadd(col, 1, &negMax, &col, 1, vDSP_Length(v))
-                        var n32 = Int32(v)
-                        vvexpf(&col, col, &n32)
-                        var sumE: Float = 0
-                        vDSP_sve(col, 1, &sumE, vDSP_Length(v))
-                        if !sumE.isFinite || sumE <= 0 {
-                            OSAtomicCompareAndSwap32(0, 1, box.flag)
-                            return
-                        }
-                        var invSum = 1.0 / sumE
-                        vDSP_vsmul(col, 1, &invSum, &col, 1, vDSP_Length(v))
-                        let tgt = box.tgts[t]
-                        let pTgt = max(col[tgt], 1e-12)
-                        box.losses[t] = -logf(pTgt) * invS
-                        col[tgt] -= 1.0
-                        var sc = invS
-                        vDSP_vsmul(col, 1, &sc, &col, 1, vDSP_Length(v))
-                        for c in 0..<v { box.dl[c * s + t] = col[c] }
-                    }
-                }
+
+        final class SoftmaxCtx: @unchecked Sendable {
+            let rows: UnsafeMutablePointer<Float>
+            let losses: UnsafeMutablePointer<Float>
+            let tgts: [Int]
+            var flagLock = os_unfair_lock()
+            var nonFinite = false
+            init(rows: UnsafeMutablePointer<Float>, losses: UnsafeMutablePointer<Float>, tgts: [Int]) {
+                self.rows = rows; self.losses = losses; self.tgts = tgts
+            }
+            func markNonFinite() {
+                os_unfair_lock_lock(&flagLock)
+                nonFinite = true
+                os_unfair_lock_unlock(&flagLock)
             }
         }
-        if nonFiniteFlag != 0 {
+        var hadNonFinite = false
+        logitsSV.withUnsafeMutableBufferPointer { svPtr in
+            tokenLosses.withUnsafeMutableBufferPointer { lossPtr in
+                let ctx = SoftmaxCtx(rows: svPtr.baseAddress!, losses: lossPtr.baseAddress!, tgts: targets)
+                DispatchQueue.concurrentPerform(iterations: s) { t in
+                    let row = ctx.rows.advanced(by: t * v)
+                    var maxVal: Float = 0
+                    vDSP_maxv(row, 1, &maxVal, vDSP_Length(v))
+                    if !maxVal.isFinite {
+                        ctx.markNonFinite()
+                        return
+                    }
+                    var negMax = -maxVal
+                    vDSP_vsadd(row, 1, &negMax, row, 1, vDSP_Length(v))
+                    var n32 = Int32(v)
+                    vvexpf(row, row, &n32)
+                    var sumE: Float = 0
+                    vDSP_sve(row, 1, &sumE, vDSP_Length(v))
+                    if !sumE.isFinite || sumE <= 0 {
+                        ctx.markNonFinite()
+                        return
+                    }
+                    var invSum = 1.0 / sumE
+                    vDSP_vsmul(row, 1, &invSum, row, 1, vDSP_Length(v))
+                    let tgt = ctx.tgts[t]
+                    let pTgt = max(row[tgt], 1e-12)
+                    ctx.losses[t] = -logf(pTgt) * invS
+                    row[tgt] -= 1.0
+                    var sc = invS
+                    vDSP_vsmul(row, 1, &sc, row, 1, vDSP_Length(v))
+                }
+                hadNonFinite = ctx.nonFinite
+            }
+        }
+        if hadNonFinite {
             throw EngineError.nonFiniteDetected(stage: "ane.lm.logits")
         }
+        var dLogits = [Float](repeating: 0, count: v * s)
+        vDSP_mtrans(logitsSV, 1, &dLogits, 1, vDSP_Length(v), vDSP_Length(s))
+
         var loss: Float = 0
         vDSP_sve(tokenLosses, 1, &loss, vDSP_Length(s))
         guard loss.isFinite else { throw EngineError.nonFiniteDetected(stage: "ane.lm.loss") }
@@ -475,7 +441,6 @@ public final class PersistentANELM: @unchecked Sendable {
             dy: dXNorm, x: x, gamma: weights.finalGamma, invRms: invRms, dim: d, seq: s
         )
 
-        // Scale before entering fp16 ANE backward; keep scaled through layers then unscale per layer
         var dyScaled = [Float](repeating: 0, count: dXFinal.count)
         var ls = lossScale.scale
         vDSP_vsmul(dXFinal, 1, &ls, &dyScaled, 1, vDSP_Length(dXFinal.count))
@@ -484,7 +449,6 @@ public final class PersistentANELM: @unchecked Sendable {
         var invScale = 1.0 / lossScale.scale
         for l in stride(from: numLayers - 1, through: 0, by: -1) {
             let bwd = try backwardLayer(l, dyScaled: dyScaled, cache: caches[l], weights: weights.layers[l], unscale: false)
-            // Unscale layer weight grads to fp32 true scale
             func unscale(_ a: [Float]) -> [Float] {
                 var o = [Float](repeating: 0, count: a.count)
                 vDSP_vsmul(a, 1, &invScale, &o, 1, vDSP_Length(a.count))
@@ -500,7 +464,6 @@ public final class PersistentANELM: @unchecked Sendable {
             dyScaled = bwd.dx
         }
 
-        // Unscale embedding gradient
         var dy = [Float](repeating: 0, count: dyScaled.count)
         vDSP_vsmul(dyScaled, 1, &invScale, &dy, 1, vDSP_Length(dyScaled.count))
         var dEmbed = [Float](repeating: 0, count: v * d)

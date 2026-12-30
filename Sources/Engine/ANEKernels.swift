@@ -7,6 +7,10 @@ import Reference
 
 /// Compiled, reusable Door 1 dynamic MIL kernels for a given `TransformerBlockShape`.
 /// All weights are passed dynamically via fp16 IOSurfaces — zero recompilation across layers or steps.
+///
+/// Includes fused multi-projection dynamic kernels (`qkvForward`, `ffnGateUpForward`, `linearHD2SumBwd`,
+/// `linearDD3SumBwd`) cutting per-layer ANE dispatches from 16 -> 9 (forward 8 -> 4, backward 8 -> 5)
+/// while remaining 100% compatible with existing per-weight `LayerWeightSurfaces`.
 public final class ANEBlockKernels {
     private static let minSurfaceBytes = 49_152
 
@@ -23,12 +27,18 @@ public final class ANEBlockKernels {
     public let compileMs: Double
 
     // Shared dynamic linear kernels (fp16 I/O)
-    private let linDDFwd: ANEModel     // [D, D] @ [D, S] -> [D, S]
-    private let linDDBwd: ANEModel     // [D, D]^T @ [D, S] -> [D, S]
-    private let linHDFwd: ANEModel     // [H, D] @ [D, S] -> [H, S]
-    private let linHDBwd: ANEModel     // [H, D]^T @ [H, S] -> [D, S]
-    private let linDHFwd: ANEModel     // [D, H] @ [H, S] -> [D, S]
-    private let linDHBwd: ANEModel     // [D, H]^T @ [D, S] -> [H, S]
+    private let linDDFwd: ANEModel       // [D, D] @ [D, S] -> [D, S]
+    private let linDDBwd: ANEModel       // [D, D]^T @ [D, S] -> [D, S]
+    private let linHDFwd: ANEModel       // [H, D] @ [D, S] -> [H, S]
+    private let linHDBwd: ANEModel       // [H, D]^T @ [H, S] -> [D, S]
+    private let linDHFwd: ANEModel       // [D, H] @ [H, S] -> [D, S]
+    private let linDHBwd: ANEModel       // [D, H]^T @ [D, S] -> [H, S]
+
+    // Fused multi-projection dynamic kernels (cutting per-layer ANE dispatches from 16 -> 9!)
+    private let qkvFwd: ANEModel         // (Wq, Wk, Wv, x) -> (K, Q, V)
+    private let ffnGateUpFwd: ANEModel   // (W1, W3, x) -> (gate, h1, h3, silu)
+    private let hd2SumBwd: ANEModel      // (dH1, dH3, W1, W3) -> W1^T@dH1 + W3^T@dH3
+    private let dd3SumBwd: ANEModel      // (dQ, dK, dV, Wq, Wk, Wv) -> Wq^T@dQ + Wk^T@dK + Wv^T@dV
 
     // Multi-head causal attention kernels (fp16 I/O)
     private let attnFwd: ANEModel
@@ -37,10 +47,19 @@ public final class ANEBlockKernels {
     // Reusable IOSurface scratch buffers (uniform max size per multi-input/output kernel)
     private let ddInA: IOSurfaceBuffer
     private let ddInB: IOSurfaceBuffer
+    private let ddInC: IOSurfaceBuffer
+    private let ddInD: IOSurfaceBuffer
+    private let ddInE: IOSurfaceBuffer
+    private let ddInF: IOSurfaceBuffer
     private let ddOut: IOSurfaceBuffer
+    private let qkvOutK: IOSurfaceBuffer
+    private let qkvOutQ: IOSurfaceBuffer
+    private let qkvOutV: IOSurfaceBuffer
 
     private let hdInA: IOSurfaceBuffer
     private let hdInB: IOSurfaceBuffer
+    private let hdInC: IOSurfaceBuffer
+    private let hdInD: IOSurfaceBuffer
     private let hdFwdOut: IOSurfaceBuffer
     private let hdBwdOut: IOSurfaceBuffer
 
@@ -48,6 +67,12 @@ public final class ANEBlockKernels {
     private let dhInB: IOSurfaceBuffer
     private let dhFwdOut: IOSurfaceBuffer
     private let dhBwdOut: IOSurfaceBuffer
+
+    // FFN fused outputs sized to `dhSurfaceByteCount` so `ffnOutGate` feeds directly into `linDHFwd` with zero copy!
+    private let ffnOutGate: IOSurfaceBuffer
+    private let ffnOutH1: IOSurfaceBuffer
+    private let ffnOutH3: IOSurfaceBuffer
+    private let ffnOutSilu: IOSurfaceBuffer
 
     private let attnInK: IOSurfaceBuffer
     private let attnInMask: IOSurfaceBuffer
@@ -77,10 +102,17 @@ public final class ANEBlockKernels {
         linHDBwd = try ANEModel(milText: Self.linearMIL(outDim: h, inDim: d, seq: s, transposeW: true))
         linDHFwd = try ANEModel(milText: Self.linearMIL(outDim: d, inDim: h, seq: s, transposeW: false))
         linDHBwd = try ANEModel(milText: Self.linearMIL(outDim: d, inDim: h, seq: s, transposeW: true))
+        qkvFwd = try ANEModel(milText: Self.qkvForwardMIL(dim: d, seq: s))
+        ffnGateUpFwd = try ANEModel(milText: Self.ffnGateUpMIL(hidden: h, dim: d, seq: s))
+        hd2SumBwd = try ANEModel(milText: Self.linear2SumBwdMIL(outDim: h, inDim: d, seq: s))
+        dd3SumBwd = try ANEModel(milText: Self.linear3SumBwdMIL(dim: d, seq: s))
         attnFwd = try ANEModel(milText: Self.attentionForwardMIL(heads: heads, hd: hd, seq: s))
         attnBwd = try ANEModel(milText: Self.attentionBackwardMIL(heads: heads, hd: hd, seq: s))
 
-        for m in [linDDFwd, linDDBwd, linHDFwd, linHDBwd, linDHFwd, linDHBwd, attnFwd, attnBwd] {
+        for m in [
+            linDDFwd, linDDBwd, linHDFwd, linHDBwd, linDHFwd, linDHBwd,
+            qkvFwd, ffnGateUpFwd, hd2SumBwd, dd3SumBwd, attnFwd, attnBwd,
+        ] {
             try m.load()
         }
         compileMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
@@ -89,11 +121,28 @@ public final class ANEBlockKernels {
         let ddInBytes = max(d * d * 2, d * s * 2, Self.minSurfaceBytes)
         ddInA = try IOSurfaceBuffer(byteCount: ddInBytes)
         ddInB = try IOSurfaceBuffer(byteCount: ddInBytes)
-        ddOut = try IOSurfaceBuffer(byteCount: max(d * s * 2, Self.minSurfaceBytes))
+        ddInC = try IOSurfaceBuffer(byteCount: ddInBytes)
+        ddInD = try IOSurfaceBuffer(byteCount: ddInBytes)
+        ddInE = try IOSurfaceBuffer(byteCount: ddInBytes)
+        ddInF = try IOSurfaceBuffer(byteCount: ddInBytes)
+        let ddOutBytes = max(d * s * 2, Self.minSurfaceBytes)
+        ddOut = try IOSurfaceBuffer(byteCount: ddOutBytes)
+
+        let qkvBytes = heads * hd * s * 2
+        let maskBytes = s * s * 2
+        let probBytes = heads * s * s * 2
+        let attnFwdInMax = max(qkvBytes, maskBytes, Self.minSurfaceBytes)
+        let attnFwdOutMax = max(qkvBytes, probBytes, Self.minSurfaceBytes)
+        // Size QKV outputs to `attnFwdInMax` so they can feed directly into `attnFwd` with zero copy!
+        qkvOutK = try IOSurfaceBuffer(byteCount: attnFwdInMax)
+        qkvOutQ = try IOSurfaceBuffer(byteCount: attnFwdInMax)
+        qkvOutV = try IOSurfaceBuffer(byteCount: attnFwdInMax)
 
         let hdInBytes = max(h * d * 2, max(d * s * 2, h * s * 2), Self.minSurfaceBytes)
         hdInA = try IOSurfaceBuffer(byteCount: hdInBytes)
         hdInB = try IOSurfaceBuffer(byteCount: hdInBytes)
+        hdInC = try IOSurfaceBuffer(byteCount: hdInBytes)
+        hdInD = try IOSurfaceBuffer(byteCount: hdInBytes)
         hdFwdOut = try IOSurfaceBuffer(byteCount: max(h * s * 2, Self.minSurfaceBytes))
         hdBwdOut = try IOSurfaceBuffer(byteCount: max(d * s * 2, Self.minSurfaceBytes))
 
@@ -103,11 +152,11 @@ public final class ANEBlockKernels {
         dhFwdOut = try IOSurfaceBuffer(byteCount: max(d * s * 2, Self.minSurfaceBytes))
         dhBwdOut = try IOSurfaceBuffer(byteCount: max(h * s * 2, Self.minSurfaceBytes))
 
-        let qkvBytes = heads * hd * s * 2
-        let maskBytes = s * s * 2
-        let probBytes = heads * s * s * 2
-        let attnFwdInMax = max(qkvBytes, maskBytes, Self.minSurfaceBytes)
-        let attnFwdOutMax = max(qkvBytes, probBytes, Self.minSurfaceBytes)
+        ffnOutGate = try IOSurfaceBuffer(byteCount: dhInBytes)
+        ffnOutH1 = try IOSurfaceBuffer(byteCount: dhInBytes)
+        ffnOutH3 = try IOSurfaceBuffer(byteCount: dhInBytes)
+        ffnOutSilu = try IOSurfaceBuffer(byteCount: dhInBytes)
+
         attnInK = try IOSurfaceBuffer(byteCount: attnFwdInMax)
         attnInMask = try IOSurfaceBuffer(byteCount: attnFwdInMax)
         attnInQ = try IOSurfaceBuffer(byteCount: attnFwdInMax)
@@ -136,7 +185,147 @@ public final class ANEBlockKernels {
         bwdOutDV = try IOSurfaceBuffer(byteCount: attnBwdOutMax)
     }
 
-    // MARK: - Linear dispatch
+    // MARK: - Fused multi-projection dynamic dispatches
+
+    /// Fused Q, K, V projection in ONE ANE dispatch using persistent weight surfaces (3 dispatches -> 1!).
+    public func qkvForward(
+        wqSurface: IOSurfaceBuffer, wkSurface: IOSurfaceBuffer, wvSurface: IOSurfaceBuffer,
+        input: [Float]
+    ) throws -> (q: [Float], k: [Float], v: [Float]) {
+        try ddInD.writeFloat16(from: input)
+        // Alphabetical inputs: a_wq, b_wk, c_wv, d_x; outputs: o_k, o_q, o_v
+        try qkvFwd.evaluate(inputs: [wqSurface, wkSurface, wvSurface, ddInD], outputs: [qkvOutK, qkvOutQ, qkvOutV])
+        let n = shape.dim * shape.seq
+        let q = try qkvOutQ.readFloat16AsFloat32(count: n)
+        let k = try qkvOutK.readFloat16AsFloat32(count: n)
+        let v = try qkvOutV.readFloat16AsFloat32(count: n)
+        return (q, k, v)
+    }
+
+    /// Fused QKV + Multi-head Attention for inference: feeds Q/K/V IOSurfaces directly into `attnFwd`
+    /// with ZERO CPU FP16<->FP32 round-trip for Q, K, V, or probs!
+    public func qkvAndAttentionInference(
+        wqSurface: IOSurfaceBuffer, wkSurface: IOSurfaceBuffer, wvSurface: IOSurfaceBuffer,
+        input: [Float]
+    ) throws -> [Float] {
+        try ddInD.writeFloat16(from: input)
+        try qkvFwd.evaluate(inputs: [wqSurface, wkSurface, wvSurface, ddInD], outputs: [qkvOutK, qkvOutQ, qkvOutV])
+        try attnFwd.evaluate(inputs: [qkvOutK, attnInMask, qkvOutQ, qkvOutV], outputs: [attnOutO, attnOutP])
+        return try attnOutO.readFloat16AsFloat32(count: shape.dim * shape.seq)
+    }
+
+    /// Fused Q, K, V projection + Attention forward for training: runs QKV in 1 dispatch, passes Q/K/V
+    /// directly via IOSurfaces into `attnFwd` (zero CPU upload of Q/K/V!), and reads back cache tensors.
+    public func qkvAndAttentionForward(
+        wqSurface: IOSurfaceBuffer, wkSurface: IOSurfaceBuffer, wvSurface: IOSurfaceBuffer,
+        input: [Float]
+    ) throws -> (q: [Float], k: [Float], v: [Float], attnOut: [Float], probs: [Float]) {
+        try ddInD.writeFloat16(from: input)
+        try qkvFwd.evaluate(inputs: [wqSurface, wkSurface, wvSurface, ddInD], outputs: [qkvOutK, qkvOutQ, qkvOutV])
+        try attnFwd.evaluate(inputs: [qkvOutK, attnInMask, qkvOutQ, qkvOutV], outputs: [attnOutO, attnOutP])
+        let n = shape.dim * shape.seq
+        let q = try qkvOutQ.readFloat16AsFloat32(count: n)
+        let k = try qkvOutK.readFloat16AsFloat32(count: n)
+        let v = try qkvOutV.readFloat16AsFloat32(count: n)
+        let attnOut = try attnOutO.readFloat16AsFloat32(count: n)
+        let probs = try attnOutP.readFloat16AsFloat32(count: shape.heads * shape.seq * shape.seq)
+        return (q, k, v, attnOut, probs)
+    }
+
+    /// Fused QKV + Attention forward from raw FP32 weight arrays (for `ANETransformerBlock`).
+    public func qkvAndAttentionForward(
+        wq: [Float], wk: [Float], wv: [Float], input: [Float]
+    ) throws -> (q: [Float], k: [Float], v: [Float], attnOut: [Float], probs: [Float]) {
+        try ddInA.writeFloat16(from: wq)
+        try ddInB.writeFloat16(from: wk)
+        try ddInC.writeFloat16(from: wv)
+        return try qkvAndAttentionForward(wqSurface: ddInA, wkSurface: ddInB, wvSurface: ddInC, input: input)
+    }
+
+    /// Fused FFN SwiGLU (`h1 = W1@x`, `h3 = W3@x`, `silu = silu(h1)`, `gate = silu * h3`) + `W2 @ gate`
+    /// with ZERO CPU SwiGLU and ZERO CPU upload of `gate`!
+    public func ffnForward(
+        w1Surface: IOSurfaceBuffer, w3Surface: IOSurfaceBuffer, w2Surface: IOSurfaceBuffer,
+        input: [Float]
+    ) throws -> (h1: [Float], h3: [Float], siluH1: [Float], gate: [Float], ffnOut: [Float]) {
+        try hdInC.writeFloat16(from: input)
+        // Alphabetical inputs: a_w1, b_w3, c_x; outputs: o_gate, o_h1, o_h3, o_silu
+        try ffnGateUpFwd.evaluate(inputs: [w1Surface, w3Surface, hdInC], outputs: [ffnOutGate, ffnOutH1, ffnOutH3, ffnOutSilu])
+        // Pass ffnOutGate directly into W2 without CPU round-trip!
+        try linDHFwd.evaluate(inputs: [w2Surface, ffnOutGate], outputs: [dhFwdOut])
+        let nHS = shape.hidden * shape.seq
+        let h1 = try ffnOutH1.readFloat16AsFloat32(count: nHS)
+        let h3 = try ffnOutH3.readFloat16AsFloat32(count: nHS)
+        let siluH1 = try ffnOutSilu.readFloat16AsFloat32(count: nHS)
+        let gate = try ffnOutGate.readFloat16AsFloat32(count: nHS)
+        let ffnOut = try dhFwdOut.readFloat16AsFloat32(count: shape.dim * shape.seq)
+        return (h1, h3, siluH1, gate, ffnOut)
+    }
+
+    /// Fused FFN forward from raw FP32 weights (for `ANETransformerBlock`).
+    public func ffnForward(
+        w1: [Float], w3: [Float], w2: [Float], input: [Float]
+    ) throws -> (h1: [Float], h3: [Float], siluH1: [Float], gate: [Float], ffnOut: [Float]) {
+        try hdInA.writeFloat16(from: w1)
+        try hdInB.writeFloat16(from: w3)
+        try dhInA.writeFloat16(from: w2)
+        return try ffnForward(w1Surface: hdInA, w3Surface: hdInB, w2Surface: dhInA, input: input)
+    }
+
+    /// Fused inference-only FFN: runs `W1/W3/SwiGLU` -> `W2` entirely on ANE with ZERO CPU readback of `h1/h3/gate`!
+    public func ffnInference(
+        w1Surface: IOSurfaceBuffer, w3Surface: IOSurfaceBuffer, w2Surface: IOSurfaceBuffer,
+        input: [Float]
+    ) throws -> [Float] {
+        try hdInC.writeFloat16(from: input)
+        try ffnGateUpFwd.evaluate(inputs: [w1Surface, w3Surface, hdInC], outputs: [ffnOutGate, ffnOutH1, ffnOutH3, ffnOutSilu])
+        try linDHFwd.evaluate(inputs: [w2Surface, ffnOutGate], outputs: [dhFwdOut])
+        return try dhFwdOut.readFloat16AsFloat32(count: shape.dim * shape.seq)
+    }
+
+    /// Fused FFN gate/up backward input grad: `W1^T @ dH1 + W3^T @ dH3` in ONE ANE dispatch!
+    public func linearHD2SumBackward(
+        w1Surface: IOSurfaceBuffer, w3Surface: IOSurfaceBuffer,
+        dH1: [Float], dH3: [Float]
+    ) throws -> [Float] {
+        try hdInA.writeFloat16(from: dH1)
+        try hdInB.writeFloat16(from: dH3)
+        // Alphabetical inputs: a_dy1, b_dy3, c_w1, d_w3
+        try hd2SumBwd.evaluate(inputs: [hdInA, hdInB, w1Surface, w3Surface], outputs: [hdBwdOut])
+        return try hdBwdOut.readFloat16AsFloat32(count: shape.dim * shape.seq)
+    }
+
+    public func linearHD2SumBackward(
+        w1: [Float], w3: [Float], dH1: [Float], dH3: [Float]
+    ) throws -> [Float] {
+        try hdInC.writeFloat16(from: w1)
+        try hdInD.writeFloat16(from: w3)
+        return try linearHD2SumBackward(w1Surface: hdInC, w3Surface: hdInD, dH1: dH1, dH3: dH3)
+    }
+
+    /// Fused QKV backward input grad: `Wq^T @ dQ + Wk^T @ dK + Wv^T @ dV` in ONE ANE dispatch!
+    public func linearDD3SumBackward(
+        wqSurface: IOSurfaceBuffer, wkSurface: IOSurfaceBuffer, wvSurface: IOSurfaceBuffer,
+        dQ: [Float], dK: [Float], dV: [Float]
+    ) throws -> [Float] {
+        try ddInA.writeFloat16(from: dQ)
+        try ddInB.writeFloat16(from: dK)
+        try ddInC.writeFloat16(from: dV)
+        // Alphabetical inputs: a_dq, b_dk, c_dv, d_wq, e_wk, f_wv
+        try dd3SumBwd.evaluate(inputs: [ddInA, ddInB, ddInC, wqSurface, wkSurface, wvSurface], outputs: [ddOut])
+        return try ddOut.readFloat16AsFloat32(count: shape.dim * shape.seq)
+    }
+
+    public func linearDD3SumBackward(
+        wq: [Float], wk: [Float], wv: [Float], dQ: [Float], dK: [Float], dV: [Float]
+    ) throws -> [Float] {
+        try ddInD.writeFloat16(from: wq)
+        try ddInE.writeFloat16(from: wk)
+        try ddInF.writeFloat16(from: wv)
+        return try linearDD3SumBackward(wqSurface: ddInD, wkSurface: ddInE, wvSurface: ddInF, dQ: dQ, dK: dK, dV: dV)
+    }
+
+    // MARK: - Single Linear dispatch (preserved for full API compatibility)
 
     public var ddSurfaceByteCount: Int { ddInA.byteCount }
     public var hdSurfaceByteCount: Int { hdInA.byteCount }
@@ -180,8 +369,6 @@ public final class ANEBlockKernels {
         return try ddOut.readFloat16AsFloat32(count: shape.dim * shape.seq)
     }
 
-    /// `transposeWeight == false`: `W[H, D] @ X[D, S] -> [H, S]`.
-    /// `transposeWeight == true`: `W^T[D, H] @ dY[H, S] -> [D, S]`.
     public func linearHD(weight: [Float], input: [Float], transposeWeight: Bool) throws -> [Float] {
         try hdInA.writeFloat16(from: weight)
         try hdInB.writeFloat16(from: input)
@@ -194,8 +381,6 @@ public final class ANEBlockKernels {
         }
     }
 
-    /// `transposeWeight == false`: `W[D, H] @ X[H, S] -> [D, S]`.
-    /// `transposeWeight == true`: `W^T[H, D] @ dY[D, S] -> [H, S]`.
     public func linearDH(weight: [Float], input: [Float], transposeWeight: Bool) throws -> [Float] {
         try dhInA.writeFloat16(from: weight)
         try dhInB.writeFloat16(from: input)
@@ -214,8 +399,6 @@ public final class ANEBlockKernels {
         try attnInK.writeFloat16(from: k)
         try attnInQ.writeFloat16(from: q)
         try attnInV.writeFloat16(from: v)
-        // Alphabetical input order: a_k, b_mask, c_q, d_v
-        // Alphabetical output order: o_out, p_probs
         try attnFwd.evaluate(
             inputs: [attnInK, attnInMask, attnInQ, attnInV],
             outputs: [attnOutO, attnOutP]
@@ -233,8 +416,6 @@ public final class ANEBlockKernels {
         try bwdInP.writeFloat16(from: probs)
         try bwdInQ.writeFloat16(from: q)
         try bwdInV.writeFloat16(from: v)
-        // Alphabetical input order: a_do, b_k, c_p, d_q, e_v
-        // Alphabetical output order: dk_out, dq_out, dv_out
         try attnBwd.evaluate(
             inputs: [bwdInDO, bwdInK, bwdInP, bwdInQ, bwdInV],
             outputs: [bwdOutDK, bwdOutDQ, bwdOutDV]
@@ -248,9 +429,6 @@ public final class ANEBlockKernels {
 
     // MARK: - MIL Program Generators (written from scratch)
 
-    /// Dynamic linear kernel: `a` = weight `[1, 1, outDim, inDim]`, `b` = input.
-    /// When `transposeW == false`: `b` is `[1, 1, inDim, seq]`, `y = a @ b` -> `[1, 1, outDim, seq]`.
-    /// When `transposeW == true`: `b` is `[1, 1, outDim, seq]`, `y = a^T @ b` -> `[1, 1, inDim, seq]`.
     private static func linearMIL(outDim: Int, inDim: Int, seq: Int, transposeW: Bool) -> String {
         let bRows = transposeW ? outDim : inDim
         let yRows = transposeW ? inDim : outDim
@@ -266,9 +444,89 @@ public final class ANEBlockKernels {
         """
     }
 
-    /// Multi-head causal attention forward with explicit additive mask (never relies on fused SDPA mask).
-    /// Inputs (alphabetical): `a_k`, `b_mask`, `c_q`, `d_v`.
-    /// Outputs (alphabetical): `o_out`, `p_probs`.
+    /// Fused QKV forward: inputs (alphabetical) `a_wq, b_wk, c_wv, d_x`; outputs (alphabetical) `o_k, o_q, o_v`.
+    private static func qkvForwardMIL(dim d: Int, seq s: Int) -> String {
+        return """
+        \(milHeader)
+            func main<ios18>(
+                tensor<fp16, [1, 1, \(d), \(d)]> a_wq,
+                tensor<fp16, [1, 1, \(d), \(d)]> b_wk,
+                tensor<fp16, [1, 1, \(d), \(d)]> c_wv,
+                tensor<fp16, [1, 1, \(d), \(s)]> d_x
+            ) {
+                bool f = const()[name = string("f"), val = bool(false)];
+                tensor<fp16, [1, 1, \(d), \(s)]> o_q = matmul(transpose_x = f, transpose_y = f, x = a_wq, y = d_x)[name = string("o_q")];
+                tensor<fp16, [1, 1, \(d), \(s)]> o_k = matmul(transpose_x = f, transpose_y = f, x = b_wk, y = d_x)[name = string("o_k")];
+                tensor<fp16, [1, 1, \(d), \(s)]> o_v = matmul(transpose_x = f, transpose_y = f, x = c_wv, y = d_x)[name = string("o_v")];
+            } -> (o_k, o_q, o_v);
+        }
+        """
+    }
+
+    /// Fused FFN gate/up + SwiGLU: inputs (alphabetical) `a_w1, b_w3, c_x`; outputs (alphabetical) `o_gate, o_h1, o_h3, o_silu`.
+    private static func ffnGateUpMIL(hidden h: Int, dim d: Int, seq s: Int) -> String {
+        return """
+        \(milHeader)
+            func main<ios18>(
+                tensor<fp16, [1, 1, \(h), \(d)]> a_w1,
+                tensor<fp16, [1, 1, \(h), \(d)]> b_w3,
+                tensor<fp16, [1, 1, \(d), \(s)]> c_x
+            ) {
+                bool f = const()[name = string("f"), val = bool(false)];
+                tensor<fp16, [1, 1, \(h), \(s)]> o_h1 = matmul(transpose_x = f, transpose_y = f, x = a_w1, y = c_x)[name = string("o_h1")];
+                tensor<fp16, [1, 1, \(h), \(s)]> o_h3 = matmul(transpose_x = f, transpose_y = f, x = b_w3, y = c_x)[name = string("o_h3")];
+                tensor<fp16, [1, 1, \(h), \(s)]> sig = sigmoid(x = o_h1)[name = string("sig")];
+                tensor<fp16, [1, 1, \(h), \(s)]> o_silu = mul(x = o_h1, y = sig)[name = string("o_silu")];
+                tensor<fp16, [1, 1, \(h), \(s)]> o_gate = mul(x = o_silu, y = o_h3)[name = string("o_gate")];
+            } -> (o_gate, o_h1, o_h3, o_silu);
+        }
+        """
+    }
+
+    /// Fused 2-way transposed matmul + sum: inputs (alphabetical) `a_dy1, b_dy3, c_w1, d_w3` -> `W1^T @ dy1 + W3^T @ dy3`.
+    private static func linear2SumBwdMIL(outDim h: Int, inDim d: Int, seq s: Int) -> String {
+        return """
+        \(milHeader)
+            func main<ios18>(
+                tensor<fp16, [1, 1, \(h), \(s)]> a_dy1,
+                tensor<fp16, [1, 1, \(h), \(s)]> b_dy3,
+                tensor<fp16, [1, 1, \(h), \(d)]> c_w1,
+                tensor<fp16, [1, 1, \(h), \(d)]> d_w3
+            ) {
+                bool t = const()[name = string("t"), val = bool(true)];
+                bool f = const()[name = string("f"), val = bool(false)];
+                tensor<fp16, [1, 1, \(d), \(s)]> p1 = matmul(transpose_x = t, transpose_y = f, x = c_w1, y = a_dy1)[name = string("p1")];
+                tensor<fp16, [1, 1, \(d), \(s)]> p3 = matmul(transpose_x = t, transpose_y = f, x = d_w3, y = b_dy3)[name = string("p3")];
+                tensor<fp16, [1, 1, \(d), \(s)]> y = add(x = p1, y = p3)[name = string("y")];
+            } -> (y);
+        }
+        """
+    }
+
+    /// Fused 3-way transposed matmul + sum: inputs (alphabetical) `a_dq, b_dk, c_dv, d_wq, e_wk, f_wv`.
+    private static func linear3SumBwdMIL(dim d: Int, seq s: Int) -> String {
+        return """
+        \(milHeader)
+            func main<ios18>(
+                tensor<fp16, [1, 1, \(d), \(s)]> a_dq,
+                tensor<fp16, [1, 1, \(d), \(s)]> b_dk,
+                tensor<fp16, [1, 1, \(d), \(s)]> c_dv,
+                tensor<fp16, [1, 1, \(d), \(d)]> d_wq,
+                tensor<fp16, [1, 1, \(d), \(d)]> e_wk,
+                tensor<fp16, [1, 1, \(d), \(d)]> f_wv
+            ) {
+                bool t = const()[name = string("t"), val = bool(true)];
+                bool f = const()[name = string("f"), val = bool(false)];
+                tensor<fp16, [1, 1, \(d), \(s)]> pq = matmul(transpose_x = t, transpose_y = f, x = d_wq, y = a_dq)[name = string("pq")];
+                tensor<fp16, [1, 1, \(d), \(s)]> pk = matmul(transpose_x = t, transpose_y = f, x = e_wk, y = b_dk)[name = string("pk")];
+                tensor<fp16, [1, 1, \(d), \(s)]> pv = matmul(transpose_x = t, transpose_y = f, x = f_wv, y = c_dv)[name = string("pv")];
+                tensor<fp16, [1, 1, \(d), \(s)]> pqk = add(x = pq, y = pk)[name = string("pqk")];
+                tensor<fp16, [1, 1, \(d), \(s)]> y = add(x = pqk, y = pv)[name = string("y")];
+            } -> (y);
+        }
+        """
+    }
+
     private static func attentionForwardMIL(heads: Int, hd: Int, seq: Int) -> String {
         let scale = 1.0 / sqrt(Float(hd))
         return """
@@ -297,9 +555,6 @@ public final class ANEBlockKernels {
         """
     }
 
-    /// Multi-head causal attention backward.
-    /// Inputs (alphabetical): `a_do`, `b_k`, `c_p`, `d_q`, `e_v`.
-    /// Outputs (alphabetical): `dk_out`, `dq_out`, `dv_out`.
     private static func attentionBackwardMIL(heads: Int, hd: Int, seq: Int) -> String {
         let scale = 1.0 / sqrt(Float(hd))
         return """

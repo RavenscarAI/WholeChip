@@ -3,6 +3,7 @@
 
 import Accelerate
 import Foundation
+import os
 import Reference
 
 public enum EngineError: Error, CustomStringConvertible, Sendable {
@@ -23,11 +24,39 @@ public enum EngineError: Error, CustomStringConvertible, Sendable {
 }
 
 public enum FiniteGuard {
+    /// Bitwise-exact SIMD4 NaN/Inf scan (exponent == 0xFF catches all NaNs and +/-Inf with zero false positives).
+    @inline(__always)
+    private static func hasNonFinite(_ ptr: UnsafePointer<Float>, count n: Int) -> Bool {
+        let uPtr = UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt32.self)
+        let expMask = SIMD4<UInt32>(repeating: 0x7F80_0000)
+        var i = 0
+        let n16 = n & ~15
+        while i < n16 {
+            let v0 = UnsafeRawPointer(uPtr.advanced(by: i)).loadUnaligned(as: SIMD4<UInt32>.self)
+            let v1 = UnsafeRawPointer(uPtr.advanced(by: i + 4)).loadUnaligned(as: SIMD4<UInt32>.self)
+            let v2 = UnsafeRawPointer(uPtr.advanced(by: i + 8)).loadUnaligned(as: SIMD4<UInt32>.self)
+            let v3 = UnsafeRawPointer(uPtr.advanced(by: i + 12)).loadUnaligned(as: SIMD4<UInt32>.self)
+            let b0 = (v0 & expMask) .== expMask
+            let b1 = (v1 & expMask) .== expMask
+            let b2 = (v2 & expMask) .== expMask
+            let b3 = (v3 & expMask) .== expMask
+            if any(b0) || any(b1) || any(b2) || any(b3) { return true }
+            i += 16
+        }
+        while i < n {
+            if (uPtr[i] & 0x7F80_0000) == 0x7F80_0000 { return true }
+            i += 1
+        }
+        return false
+    }
+
     public static func ensureFinite(_ values: [Float], stage: String) throws {
-        for v in values {
-            if !v.isFinite {
-                throw EngineError.nonFiniteDetected(stage: stage)
-            }
+        let bad = values.withUnsafeBufferPointer { buf -> Bool in
+            guard let base = buf.baseAddress, !buf.isEmpty else { return false }
+            return hasNonFinite(base, count: buf.count)
+        }
+        if bad {
+            throw EngineError.nonFiniteDetected(stage: stage)
         }
     }
 }
@@ -58,9 +87,14 @@ public struct SGDOptimizer: Sendable {
     public func step(param: inout [Float], scaledGrad: [Float], name: String) throws {
         precondition(param.count == scaledGrad.count)
         try FiniteGuard.ensureFinite(scaledGrad, stage: "sgd.grad.\(name)")
-        let coeff = -learningRate / lossScale.scale
-        for i in 0..<param.count {
-            param[i] += coeff * scaledGrad[i]
+        var coeff = -learningRate / lossScale.scale
+        let n = param.count
+        if n > 0 {
+            param.withUnsafeMutableBufferPointer { pBuf in
+                scaledGrad.withUnsafeBufferPointer { gBuf in
+                    vDSP_vsma(gBuf.baseAddress!, 1, &coeff, pBuf.baseAddress!, 1, pBuf.baseAddress!, 1, vDSP_Length(n))
+                }
+            }
         }
         try FiniteGuard.ensureFinite(param, stage: "sgd.param.\(name)")
     }
@@ -77,7 +111,8 @@ public struct AdamTensorState: Sendable {
     }
 }
 
-/// AdamW optimizer with scale-invariant loss-scale handling (`eps * scale`) and strict NaN/Inf halt.
+/// AdamW optimizer with scale-invariant loss-scale handling (`eps * scale`), single-pass multi-core SIMD4
+/// vectorization, and strict fused NaN/Inf halt.
 public struct AdamWOptimizer: Sendable {
     public var learningRate: Float
     public let beta1: Float
@@ -110,69 +145,132 @@ public struct AdamWOptimizer: Sendable {
     /// Updates `param` using `scaledGrad` (which was multiplied by `lossScale.scale` during backward).
     /// Because `m_hat` scales by `S` and `sqrt(v_hat)` scales by `S`, using `eps * S` makes the
     /// Adam update invariant to `S` without dividing `learningRate` by `S`.
+    /// Algebraically simplifies `lr * (m/bc1) / (sqrt(v/bc2) + eps*S)` into
+    /// `(lr * sqrt(bc2) / bc1) * m / (sqrt(v) + eps * S * sqrt(bc2))` (1 div instead of 3)
+    /// and fuses input/output finiteness checks into a single NEON SIMD4 pass!
     public func update(param: inout [Float], scaledGrad: [Float], state: inout AdamTensorState, name: String) throws {
         precondition(param.count == scaledGrad.count && param.count == state.m.count)
         precondition(stepCount > 0, "Call nextStep() before update()")
-        try FiniteGuard.ensureFinite(scaledGrad, stage: "adam.grad.\(name)")
+
+        let n = param.count
+        if n == 0 { return }
 
         let bc1 = 1.0 - powf(beta1, Float(stepCount))
         let bc2 = 1.0 - powf(beta2, Float(stepCount))
-        let scaledEps = eps * lossScale.scale
+        let sqrtBC2 = sqrtf(bc2)
+        let stepScale = learningRate * sqrtBC2 / bc1
+        let epsEff = eps * lossScale.scale * sqrtBC2
+        let b1 = beta1, b2 = beta2
         let oneMinusB1 = 1.0 - beta1
         let oneMinusB2 = 1.0 - beta2
         let wdFactor = 1.0 - learningRate * weightDecay
 
-        // Parallelize across CPU cores when tensor is large (>= 65,536 elements)
-        let n = param.count
+        @Sendable
+        @inline(__always)
+        func runRange(
+            _ p: UnsafeMutablePointer<Float>,
+            _ g: UnsafePointer<Float>,
+            _ m: UnsafeMutablePointer<Float>,
+            _ v: UnsafeMutablePointer<Float>,
+            start: Int,
+            end: Int
+        ) -> Int32 {
+            // Returns 0=ok, 1=bad grad, 2=bad param
+            let vB1 = SIMD4<Float>(repeating: b1)
+            let vB2 = SIMD4<Float>(repeating: b2)
+            let v1mB1 = SIMD4<Float>(repeating: oneMinusB1)
+            let v1mB2 = SIMD4<Float>(repeating: oneMinusB2)
+            let vWD = SIMD4<Float>(repeating: wdFactor)
+            let vStep = SIMD4<Float>(repeating: stepScale)
+            let vEps = SIMD4<Float>(repeating: epsEff)
+            let expMask = SIMD4<UInt32>(repeating: 0x7F80_0000)
+
+            var i = start
+            let end4 = start + ((end - start) & ~3)
+            while i < end4 {
+                let gv = UnsafeRawPointer(g.advanced(by: i)).loadUnaligned(as: SIMD4<Float>.self)
+                let gBits = unsafeBitCast(gv, to: SIMD4<UInt32>.self)
+                if any((gBits & expMask) .== expMask) { return 1 }
+
+                let mv = vB1 * UnsafeRawPointer(m.advanced(by: i)).loadUnaligned(as: SIMD4<Float>.self) + v1mB1 * gv
+                let vv = vB2 * UnsafeRawPointer(v.advanced(by: i)).loadUnaligned(as: SIMD4<Float>.self) + v1mB2 * (gv * gv)
+                let pv = UnsafeRawPointer(p.advanced(by: i)).loadUnaligned(as: SIMD4<Float>.self) * vWD
+                    - vStep * mv / (vv.squareRoot() + vEps)
+
+                let pBits = unsafeBitCast(pv, to: SIMD4<UInt32>.self)
+                if any((pBits & expMask) .== expMask) { return 2 }
+
+                UnsafeMutableRawPointer(m.advanced(by: i)).storeBytes(of: mv, as: SIMD4<Float>.self)
+                UnsafeMutableRawPointer(v.advanced(by: i)).storeBytes(of: vv, as: SIMD4<Float>.self)
+                UnsafeMutableRawPointer(p.advanced(by: i)).storeBytes(of: pv, as: SIMD4<Float>.self)
+                i += 4
+            }
+            while i < end {
+                let gi = g[i]
+                if !gi.isFinite { return 1 }
+                let mi = b1 * m[i] + oneMinusB1 * gi
+                let vi = b2 * v[i] + oneMinusB2 * gi * gi
+                let pi = p[i] * wdFactor - stepScale * mi / (sqrtf(vi) + epsEff)
+                if !pi.isFinite { return 2 }
+                m[i] = mi
+                v[i] = vi
+                p[i] = pi
+                i += 1
+            }
+            return 0
+        }
+
+        var statusCode: Int32 = 0
         if n >= 65_536 {
-            let chunkSize = max(16_384, (n + 7) / 8)
+            let chunkSize = max(16_384, ((n + 7) / 8 + 3) & ~3)
             let chunks = (n + chunkSize - 1) / chunkSize
-            let lr = learningRate
-            let b1 = beta1, b2 = beta2
-            struct RawPtrs: @unchecked Sendable {
+            final class RawCtx: @unchecked Sendable {
                 let p: UnsafeMutablePointer<Float>
                 let g: UnsafePointer<Float>
                 let m: UnsafeMutablePointer<Float>
                 let v: UnsafeMutablePointer<Float>
+                var errLock = os_unfair_lock()
+                var errCode: Int32 = 0
+                init(p: UnsafeMutablePointer<Float>, g: UnsafePointer<Float>, m: UnsafeMutablePointer<Float>, v: UnsafeMutablePointer<Float>) {
+                    self.p = p; self.g = g; self.m = m; self.v = v
+                }
             }
             param.withUnsafeMutableBufferPointer { pBuf in
                 scaledGrad.withUnsafeBufferPointer { gBuf in
                     state.m.withUnsafeMutableBufferPointer { mBuf in
                         state.v.withUnsafeMutableBufferPointer { vBuf in
-                            let ptrs = RawPtrs(
-                                p: pBuf.baseAddress!, g: gBuf.baseAddress!,
-                                m: mBuf.baseAddress!, v: vBuf.baseAddress!
-                            )
+                            let ctx = RawCtx(p: pBuf.baseAddress!, g: gBuf.baseAddress!, m: mBuf.baseAddress!, v: vBuf.baseAddress!)
                             DispatchQueue.concurrentPerform(iterations: chunks) { c in
                                 let start = c * chunkSize
                                 let end = min(start + chunkSize, n)
-                                for i in start..<end {
-                                    let g = ptrs.g[i]
-                                    let m = b1 * ptrs.m[i] + oneMinusB1 * g
-                                    let v = b2 * ptrs.v[i] + oneMinusB2 * g * g
-                                    ptrs.m[i] = m
-                                    ptrs.v[i] = v
-                                    let mHat = m / bc1
-                                    let vHat = v / bc2
-                                    ptrs.p[i] = ptrs.p[i] * wdFactor - lr * mHat / (sqrtf(vHat) + scaledEps)
+                                let rc = runRange(ctx.p, ctx.g, ctx.m, ctx.v, start: start, end: end)
+                                if rc != 0 {
+                                    os_unfair_lock_lock(&ctx.errLock)
+                                    if ctx.errCode == 0 || rc == 1 { ctx.errCode = rc }
+                                    os_unfair_lock_unlock(&ctx.errLock)
                                 }
                             }
+                            statusCode = ctx.errCode
                         }
                     }
                 }
             }
         } else {
-            for i in 0..<n {
-                let g = scaledGrad[i]
-                let m = beta1 * state.m[i] + oneMinusB1 * g
-                let v = beta2 * state.v[i] + oneMinusB2 * g * g
-                state.m[i] = m
-                state.v[i] = v
-                let mHat = m / bc1
-                let vHat = v / bc2
-                param[i] = param[i] * wdFactor - learningRate * mHat / (sqrtf(vHat) + scaledEps)
+            statusCode = param.withUnsafeMutableBufferPointer { pBuf in
+                scaledGrad.withUnsafeBufferPointer { gBuf in
+                    state.m.withUnsafeMutableBufferPointer { mBuf in
+                        state.v.withUnsafeMutableBufferPointer { vBuf in
+                            runRange(pBuf.baseAddress!, gBuf.baseAddress!, mBuf.baseAddress!, vBuf.baseAddress!, start: 0, end: n)
+                        }
+                    }
+                }
             }
         }
-        try FiniteGuard.ensureFinite(param, stage: "adam.param.\(name)")
+
+        if statusCode == 1 {
+            throw EngineError.nonFiniteDetected(stage: "adam.grad.\(name)")
+        } else if statusCode == 2 {
+            throw EngineError.nonFiniteDetected(stage: "adam.param.\(name)")
+        }
     }
 }
