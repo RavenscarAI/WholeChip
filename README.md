@@ -15,7 +15,7 @@ Built by **Barnaby Carter-Scofield & Jo Fletcher** at **[Ravenscar AI](https://r
 
 ## What is WholeChip?
 
-Modern Apple Silicon Macs have powerful AI hardware built directly into the chip, including dedicated 8-bit GPU matrix units and Apple's 16-core Neural Engine. Standard Mac AI tools leave most of that hardware sitting idle.
+Modern Apple Silicon Macs have powerful AI hardware built directly into the chip — dedicated 8-bit GPU matrix units, Apple's Neural Engine (up to 32 cores across Dual-ANE on M6), and ARMv9 SME matrix units on the CPU. Standard Mac AI tools leave most of that hardware sitting idle.
 
 **WholeChip** is a native macOS app and open-source pure-Swift engine written from scratch (zero third-party Swift dependencies) to put the **GPU, Neural Engine, and CPU to work together** over Apple Silicon's shared unified memory.
 
