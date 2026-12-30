@@ -1,131 +1,73 @@
-# WholeChip by Ravenscar AI
+# WholeChip — by Ravenscar AI
 
-**License:** [AGPL-3.0](LICENSE) + [Commercial License](COMMERCIAL-LICENSE.md) · **DOI:** [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) · **Tests:** 35/35 Passing · **Platform:** macOS Apple Silicon · **X:** [@RavenscarAI](https://x.com/RavenscarAI) · **Web:** [ravenscar.ai/wholechip](https://ravenscar.ai/wholechip)
+[![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-EE462F?style=flat-square)](LICENSE)
+[![Version](https://img.shields.io/badge/Release-v0.2.2-211916?style=flat-square&labelColor=EE462F)](https://github.com/RavenscarAI/WholeChip/releases/tag/v0.2.2)
+[![Swift Tests](https://img.shields.io/badge/Tests-35%2F35%20Swift%20%2B%20101%2F101%20Kernel-211916?style=flat-square&labelColor=FCE79E)](Tests/)
+[![Zenodo DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25623941-211916?style=flat-square&labelColor=EE462F)](https://doi.org/10.5281/zenodo.25623941)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon-211916?style=flat-square)](https://ravenscar.ai/wholechip)
 
-### What is WholeChip?
+**Wake up the whole chip on Apple Silicon.**  
+Built by **Barnaby Carter-Scofield & Jo Fletcher** at **[Ravenscar AI](https://ravenscar.ai/wholechip)** · **X:** [@RavenscarAI](https://x.com/RavenscarAI) · **Contact:** [hello@ravenscar.ai](mailto:hello@ravenscar.ai)
 
-Apple's M6 chip has two pieces of AI hardware that standard Mac ML tools mostly leave sitting idle during training: the 8-bit FP8 math units on the GPU and the 16-core Apple Neural Engine.
-
-**WholeChip** (built by **Barnaby Carter-Scofield & Jo Fletcher**, Founders of **Ravenscar AI**) is a native, zero-dependency Swift engine and macOS app written from scratch to unlock both. On a stock 16 GB Apple M6 Mac mini, the FP8 GPU path trains small LLMs **2.1x to 2.4x faster than Apple's MLX** (`32.9k` vs `13.8k tok/s` on Stories110M, finishing a 400-step run `1.66x` faster in wall-clock time). WholeChip also runs a trained teacher model on the Neural Engine alongside the GPU student, documents what actually works and breaks on the M6 Neural Engine under macOS 27.2.1, and includes an optional Python/MLX runner (whose Metal 4.1 fix was merged upstream into NetProjects' repo) for running Meta's 30B Muse Glimmer model in 2-bit on 16 GB of RAM.
-
-Every benchmark script and raw log is committed in this repository. Community probe runs and scaling results on M4, M5, and M6 Max or Ultra machines are welcome.
-
-![WholeChip: Wake up the whole chip on Apple M6](docs/assets/hero-ravenscar.png)
-
----
-
-### Technical Breakdown (Stock 16 GB Apple M6, macOS 27.2.1 `26B131`, SIP Enabled)
-
-1. **Zero-Dependency Swift Metal 4.1 FP8 (`E4M3`) NAX + Direct-Device FlashAttention-2 Training (`2.09×–2.40×` Compiled Python MLX `0.33.0` BF16):**
-   - Uses Metal 4.1 (`0x40001`) `metal_fp8_e4m3_format` `matmul2d` (`64×128`, `sg=4`) with delayed activation scaling, direct-device NAX FlashAttention-2 (`6.25 KB` fwd / `8.25 KB` bwd SRAM), fused `QKV`/`W13`, coalesced transposed `wLMHead_T`, and hardware BF16 2D gradients and AdamW moments (`-755 MB` on Stories110M, `-2.62 GB` on 28L 447M).
-   - **Warm 3-trial `Stories110M` (`134.11M`, untied `V=32k`, identical non-overlapping batches; `mlx 0.33.0` with `mx.metal.is_nax_available() == True`):**
-     - `b=8, m=1`: **`26,549 tok/s`** vs WholeChip FP16 **`15,980 tok/s`** (`1.66×`) vs compiled Python `mlx 0.33.0` BF16 **`12,725 tok/s`** (**`2.09×`**; script: [`scripts/bench_mlx_stories110m.py`](scripts/bench_mlx_stories110m.py)).
-     - `b=8, m=4`: **`32,876 tok/s`** vs compiled Python `mlx 0.33.0` BF16 **`13,837 tok/s`** (**`2.38×`** at identical batch; idiomatic `b=32, m=1` MLX measured **`11,688 tok/s`**, `b=16, m=1` **`10,863 tok/s`**).
-     - `b=8, m=8`: **`34,251 tok/s`** vs compiled Python `mlx 0.33.0` BF16 **`14,263 tok/s`** (Trial 3; Trials 1–2 hit memory pressure in unrolled `mx.compile` on 16 GB; **`2.40×`**).
-   - **Sustained 400-step convergence curve (`3.28M` unique tokens, `b=8, m=4`, cosine LR `3e-4 → 3e-5`, one seed, held-out validation across 64 unseen sequences):** FP8 reaches **`3.2388`** held-out val loss in **`108.2 s`** (`31,382 tok/s`) vs FP16 **`3.2105`** in **`180.0 s`** (`18,645 tok/s`), a **`1.66×`** wall-clock speedup (`1.68×` median step throughput, **`2.27×`** sustained vs MLX `b=8, m=4`) within **`+0.028` nats** (still widening slowly: `−0.012` at step 150, `+0.014` at 300, `+0.028` at 400). *Note: the trainer FP8 vs FP16 comparison also includes `matmul2d` attention/QKV fusion and BF16 grads/moments vs MPS + FP32 grads/moments; the clean precision A/B is the identical-kernel `4096³` control below.*
-   - **Same-batch `Qwen3-0.6B-MHA` (`447.28M`, 28L MHA @ `V=32k`, synthetic init):** `b=4, m=4` FP8 **`8,794 tok/s`** vs FP16 **`4,916 tok/s`** (**`1.79×`** at identical batch); `b=8, m=4` FP8 reaches **`9,334 tok/s`**.
-   - **Same-kernel `4096³` hardware control (`ne-probe --whole-chip --trials 3`):** On a cool-start 3-trial run ([`whole-chip-apple-m6-26b131-v0.2.1-cool.json`](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.json)), identical `matmul2d` (`64×128`, `sg=4`, `4096³`) achieves **`35.45 TFLOPS`** in FP8 vs **`17.46 TFLOPS`** in FP16 (**`2.03×`**), MPS FP16 (`2048³`) measures **`18.96 TFLOPS`**, and FP8 NAX + ANE + CPU simultaneous reaches **`42.03 TFLOPS`** (`42.07 / 42.03 / 41.88 TF`, **`2.22×`** vs MPS FP16). Under sustained warm thermal load (`v0.2.0` [`whole-chip-apple-m6-26b131.json`](docs/results/whole-chip-apple-m6-26b131.json)), FP8 NAX measures **`32.75 TFLOPS`** vs **`15.92 TFLOPS`** NAX FP16 (**`2.06×`**) and **`35.59 TFLOPS`** whole-chip (`1.97×` vs `18.07 TF` MPS FP16); `mlx 0.33.0` `4096³` measures **`15.26 TFLOPS`** (`float16`) and **`15.30 TFLOPS`** (`bfloat16`, **`2.14×–2.32×`**).
-2. **Verified Apple M6 / macOS 27.2.1 Neural Engine Hardware Probe Findings:**
-   - Documents and verifies against CPU FP32 references: two-`BLOBFILE` rejection, stale cached weights on file rewrite + unload/reload, alphabetical multi-output ordering, `_ANECompiler` rejection of `constexpr_affine_dequantize` (int8), and **CPU-verified execution of `constexpr_lut_to_dense` (4-bit LUT weights)** (`cos = 1.000000`, `maxErr = 0.0004`, `lo-nibble-first` packing, `19.7 ms` compile, `169.9 µs` eval; `0.52 MB` vs `2.10 MB` input blob, noting compile-time memory expansion inside `aned` is not observable from user-space).
-3. **Single-`BLOBFILE` Spatial-Batched (`aneBatch=8`) Fused ANE Transformer + Pipelined `ANE Teacher ‖ FP8 GPU Student` Distillation:**
-   - Fuses an entire transformer layer into one `_ANEInMemoryModel` program with `aneBatch=8` spatial batching and pipelines frozen ANE teacher execution concurrently ahead of the FP8 GPU student.
-   - **Trained-teacher verification (`WholeChip-50M`, 60M ANE Teacher loaded via `--teacher-checkpoint` → 60M FP8 GPU Student, 150 steps):** The distilled student beats an equal-step no-teacher baseline on held-out validation loss (**`4.0429`** vs **`4.0686`**, from a teacher trained to `3.4427`) while running at **`55,718 tok/s`** (`GPU 147.0 ms` ‖ `ANE 116.9 ms` = **`1.80×`** pipelining gain vs sequential execution).
-   - **Candid accounting:** Compared against training the student alone (`73,766 tok/s`), adding the teacher reduces end-to-end throughput by `24.5%` (GPU computes the teacher's `V=32k` LM-head + KL loss, and teacher hidden states currently copy through CPU for RMSNorm/transpose). In data-parallel `--mode hybrid`, GPU-only FP8 (`32.9k tok/s`) outperforms hybrid (`~21.6k tok/s`) once warm.
-4. **Optional Python/MLX 30B Speculative Chat Runner (`scripts/muse_glimmer_chat.py`):**
-   - Runs Meta's **Muse Glimmer 1.5 30B** (Apache 2.0) via NetProjects' **2-bit LayerFit™ TCQ text build** and **DFlash-2 4-bit drafter** on Python `mlx 0.33.0` + `mlx-lm 0.32.2`.
-   - **Why it exists:** At our pinned commit `774da19`, stock `glimmer_trellis.py` failed to compile on macOS 27.2.1 Apple M6 (`no matching member function for call to 'get_destination_cooperative_tensor'`; our Metal 4.1 fix was merged upstream by NetProjects in `2d96c0e` on Dec 26), and falls back on non-NAX Macs (`M1–M4`) to `plain()`, which allocates a `265 MB` FP16 dense matrix per FFN slab. WholeChip patches both at load time via [`scripts/trellis_kernels.py`](scripts/trellis_kernels.py) (verified `49/49` by [`scripts/test_trellis_kernels.py`](scripts/test_trellis_kernels.py): Pure Metal 3.0 `simdgroup_half8x8` non-NAX kernel tested on M6 with non-NAX path forced is **`1.17×–10.35×`** faster across `M=2..32` on real `L26 gate_proj` with `0–1.3 MB` temp vs `265 MB`, `cos ≥ 0.999999`, plus fused M6 NAX MLP/Attention/RMSNorm kernels) and adds a custom MLX DFlash-2 runner with `mx.set_wired_limit()` memory pinning, load-time shader warmup, Q3 (`8.89 GB` active) or Q4 (`9.21 GB`) drafter requantization, adaptive block sizing (`B=8..16`), `64 MB` Metal buffer cache cap, `16K–24K` output limits in `WholeChip.app`, pinned Hugging Face commit SHAs, real `sysctl vm.swapusage` telemetry, and thinking-budget reservation.
-   - **Measured range across prompts (Instant mode, [`scripts/bench_muse30b_real.py`](scripts/bench_muse30b_real.py) → [`muse30b-real-weights-bench.json`](docs/results/logs/muse30b-real-weights-bench.json)):** **`26.97–96.27 tok/s`** (Q3, `86.77 tok/s` Swift LRU code vs `78.38 tok/s` stock unfused `+10.7%`) and **`29.97–103.73 tok/s`** (Q4) vs `16.35–17.38 tok/s` solo (`1.55×–6.34×`, driven primarily by Meta's DFlash-2 drafter; solo M=1 rises `+5.3%–9.5%` from `15.58–15.93` to `16.41–17.37 tok/s` with WholeChip fusions).
+![WholeChip by Ravenscar AI: Wake up the whole chip on Apple Silicon](docs/assets/hero-ravenscar.png)
 
 ---
 
-![WholeChip Metal 4.1 FP8 NAX Training Benchmarks on Stock 16 GB Apple M6](docs/assets/training-m6.png)
+## What is WholeChip?
 
-![FP8 vs FP16 400-Step Convergence Curve and Held-Out Validation Loss](docs/assets/convergence-m6.png)
+Modern Apple Silicon Macs have powerful AI hardware built directly into the chip, including dedicated 8-bit GPU matrix units and Apple's 16-core Neural Engine. Standard Mac AI tools leave most of that hardware sitting idle.
 
-![Single-Chip Pipelined ANE Teacher || FP8 GPU Student Distillation](docs/assets/distillation-m6.png)
+**WholeChip** is a native macOS app and open-source pure-Swift engine written from scratch (zero third-party Swift dependencies) to put the **GPU, Neural Engine, and CPU to work together** over Apple Silicon's shared unified memory.
 
----
+### What it unlocks on a base 16 GB Apple M6 Mac mini
 
-## Verified Benchmark Summary (Apple M6 `Mac18,5`, 16 GB, macOS 27.2.1)
+- **3.4×–3.5× more raw AI compute (`64.6–65.8 TFLOPS`):** Running **Metal 4.1 NAX FP8**, **Dual-ANE (`2×` ANE, 32 cores at up to `33.3 TF`)**, and **ARMv9 SME2.1 CPU (`8.75 TF` FP8)** simultaneously reaches **64.63 TFLOPS** 3-trial median (**65.81 TFLOPS** Trial 1, **`3.44×–3.50×`** standard Mac GPU solo — up `+53.8%` from `42.03 TFLOPS` in `v0.2.1`).
+- **2.1× to 2.4× faster local model training:** Trains small language models in pure Swift at **26.5k to 34.3k tokens/sec** versus **12.7k to 14.3k tokens/sec** in Apple's compiled Python MLX (`0.33.0`) on the exact same machine and data batches.
+- **Two models training on one chip at once:** Runs a trained 60M teacher model on the Apple Neural Engine at the same time a 60M student model trains on the GPU (`55,718 tok/s`, beating an equal-step solo baseline on held-out validation loss).
+- **Fast, private 30B local chat in ~9 GB of RAM:** Includes an optional Python/MLX chat runner and native Mac app UI for Meta's open 30-billion-parameter **Muse Glimmer 1.5** model (via NetProjects' 2-bit LayerFit™ TCQ build and Meta's DFlash-2 drafter, accelerated with WholeChip's ultra-fused 10-kernel/layer Metal Trellis kernels and Tree-16 speculative decoding) reaching **106.6 tokens/sec** on maths (`+20.4%` vs stock, exact parity), **86.4 tokens/sec** on Swift coding (`+33.1%` vs stock, exact parity), and **30.7 tokens/sec** on explanations completely offline.
+- **Pure-Swift speculative serving simulator:** Single-dispatch fused ANE draft + single-encoder Metal architecture hits **393.9 tokens/sec** on a synthetic 0.6B target (`K=8`, `100% MATCH`, up from `376.6 tok/s` in `v0.2.1`) and **15.76 tok/s** solo (`137.2 GB/s` cool) / up to **106.3 tok/s** simulated speculative on a 52-layer 30B-shape backbone.
+- **Verified beyond M6:** Hardware probes verified on a physical **Apple M1** (**10.43 TFLOPS** FP16 whole-chip, `5.47×` M1 GPU solo, driven primarily by M1's `9.24 TF` Neural Engine), plus standalone non-NAX Metal 3.0 kernels targeting M1–M4 Macs (**10.35×** faster on a real 30B FFN layer at `M=8` with `265 MB → 0.1 MB` temporary RAM when tested forced on M6).
 
-Full training & probe report: [`docs/results/v0.2.0-benchmarks-apple-m6-26b131.md`](docs/results/v0.2.0-benchmarks-apple-m6-26b131.md) · `v0.2.1` raw logs: [`whole-chip-apple-m6-26b131-v0.2.1-cool.md`](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.md), [`ne4-speculative-serve-apple-m6-26b131.md`](docs/results/ne4-speculative-serve-apple-m6-26b131.md), [`muse30b-apple-m6-26b131.json`](docs/results/muse30b-apple-m6-26b131.json), [`muse30b-real-weights-bench.json`](docs/results/logs/muse30b-real-weights-bench.json), [`trellis-metal3-vs-plain-m6.json`](docs/results/logs/trellis-metal3-vs-plain-m6.json), [`whole-chip-apple-m1-26c62.md`](docs/results/whole-chip-apple-m1-26c62.md) · Technical report (Zenodo `v0.2.0` DOI): [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941) ([`docs/ZENODO-REPORT.md`](docs/ZENODO-REPORT.md)).
+**Built for verification, not hype:** Every number on this page is backed by a committed raw JSON/JSONL log in [`docs/results/`](docs/results/), **35/35** Swift hardware tests, **101/101** custom kernel parity checks, clear labels wherever a benchmark uses synthetic weights, and an honest Limitations section below.
 
-### 1. Pure-Swift Training & Trained-Teacher Distillation (`tinystories_data00.bin`, `V=32,000`, Warm Medians)
-
-| Model & Mode | Config | Median Speed | Comparison / Held-Out Val Loss | Raw Log |
-| :--- | :--- | ---: | :--- | :--- |
-| `Stories110M` (`134.11M`), Python `mlx 0.33.0` (bf16) | `b=8, m=1` | 12,725 tok/s | Reproducible MLX baseline (3 trials) | [`mlx-b8-m1.json`](docs/results/logs/mlx-stories110m-bf16-b8-m1.json) |
-| `Stories110M`, WholeChip Swift **FP16** | `b=8, m=1` | 15,980 tok/s | `1.26×` MLX (3 trials) | [`wc-fp16-m1.jsonl`](docs/results/logs/wc-stories110m-fp16-b8-m1-t1.jsonl) |
-| **`Stories110M`, WholeChip Swift FP8 NAX** | `b=8, m=1` | **26,549 tok/s** | **`2.09×` MLX** / `1.66×` WC FP16 (3 trials) | [`wc-fp8-m1.jsonl`](docs/results/logs/wc-stories110m-fp8-b8-m1-t1.jsonl) |
-| `Stories110M`, Python `mlx 0.33.0` (bf16) | `b=8, m=4` | 13,837 tok/s | Reproducible MLX baseline (3 trials) | [`mlx-b8-m4.json`](docs/results/logs/mlx-stories110m-bf16-b8-m4.json) |
-| **`Stories110M`, WholeChip Swift FP8 NAX** | `b=8, m=4` | **32,876 tok/s** | **`2.38×` MLX** (`31,382 tok/s` over 400 steps; val `3.2388` vs FP16 `3.2105`) | [`wc-fp8-400.jsonl`](docs/results/logs/wc-curve-stories110m-fp8-400.jsonl) |
-| **`Stories110M`, WholeChip Swift FP8 NAX** | `b=8, m=8` | **34,251 tok/s** | **`2.40×` MLX** (T3: 14,263 tok/s) | [`wc-fp8-m8.jsonl`](docs/results/logs/wc-stories110m-fp8-b8-m8-t1.jsonl) |
-| `Qwen3-0.6B-MHA` (`447.28M`, 28L @ `V=32k`), FP16 vs FP8 | `b=4, m=4` | 4,916 → **8,794 tok/s** | **`1.79×`** same-batch (`9,334 tok/s` at `b=8, m=4`) | [`wc-qwen06b.jsonl`](docs/results/logs/wc-qwen06b-fp8-b4-m4.jsonl) |
-| `WholeChip-50M` (`60.04M`), Student alone vs **Trained ANE Teacher** | `b=8, m=4` (150 steps) | 73,766 → **55,718 tok/s** | Val **`4.0429`** vs `4.0686` (`1.80×` pipeline overlap vs sequential) | [`wc-distill.jsonl`](docs/results/logs/wc-distill-student50m-aneteacher.jsonl) |
-
-### 2. Whole-Chip Synthetic Compute Controls (`ne-probe --whole-chip --trials 3`)
-
-*Both cool-start (`v0.2.1`: [`whole-chip-apple-m6-26b131-v0.2.1-cool.json`](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.json)) and sustained warm (`v0.2.0`: [`whole-chip-apple-m6-26b131.json`](docs/results/whole-chip-apple-m6-26b131.json)) 3-trial medians are committed side-by-side.*
-
-| Configuration | Cool-Start Median (`v0.2.1`) | Warm Median (`v0.2.0`) | Ratio vs MPS FP16 |
-| :--- | ---: | ---: | :--- |
-| CPU Solo (Accelerate AMX/SME FP32 `1024³`) | 2.11 TF | 2.10 TF | 0.11×–0.12× |
-| Python `mlx 0.33.0` FP16 / BF16 (`4096³`, `is_nax_available=True`) | — | 15.26 / 15.30 TF | 0.84×–0.85× |
-| Metal 4.1 NAX `matmul2d` **FP16 control** (`64×128`, `4096³`) | 17.46 TF | 15.92 TF | 0.88×–0.92× |
-| ANE Solo (FP16 `4× conv1x1` `2048×2048×256`) | 15.56 TF | 17.85 TF | 0.82×–0.99× |
-| Metal MPS FP16 Solo (`4× 2048³`) | 18.96 TF | 18.07 TF | 1.00× |
-| FP16 GPU + ANE + CPU Simultaneous | 30.84 TF | 27.95 TF | 1.55×–1.63× |
-| **Metal 4.1 NAX `matmul2d` FP8 `E4M3` (`64×128`, `4096³`)** | **35.45 TF** | **32.75 TF** | **1.81×–1.87×** (**2.03×–2.06×** NAX FP16 · **2.14×–2.32×** MLX BF16) |
-| **Mixed-Precision Aggregate (FP8 NAX + ANE FP16 + CPU FP32)** | **42.03 TF** | **35.59 TF** | **1.97×–2.22×** (`42.07 / 42.03 / 41.88 TF` across 3 cool trials) |
-
-### 3. Optional Python 30B Runner (`scripts/muse_glimmer_chat.py`, MLX + `mlx-lm`)
-
-Raw log: [`docs/results/logs/muse30b-real-weights-bench.json`](docs/results/logs/muse30b-real-weights-bench.json) (isolated subprocesses via [`scripts/bench_muse30b_real.py`](scripts/bench_muse30b_real.py)).
-
-| Config | Active MLX RAM (Cache) | Explanation (512 tok) | Code (Swift LRU, 512 tok) | Math (`3x+7=28`, 106 tok) | Solo M=1 |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| Stock Unfused `glimmer_trellis` + DFlash-2 Q3 (`--no-fusions`) | `8.89 GB` (`0.00 GB`) | 28.61 tok/s (`1.80×`) | 78.38 tok/s (`4.92×`, exact) | 94.82 tok/s (`6.08×`, exact) | 15.58–15.93 tok/s |
-| **WholeChip Fused + DFlash-2 Q3 (`B=8..16`)** | `8.89 GB` (`0.00 GB`) | 26.97 tok/s (`1.55×`) | **86.77 tok/s** (`5.02×`, exact) | **96.27 tok/s** (`5.87×`, exact) | 16.41–17.37 tok/s |
-| **WholeChip Fused + DFlash-2 Q4 (`B=8..16`)** | `9.21 GB` (`0.00 GB`) | **29.97 tok/s** (`1.79×`) | 83.12 tok/s (`4.78×`) | **103.73 tok/s** (`6.34×`, exact) | 16.35–17.38 tok/s |
-
-*Caveats: (1) NetProjects reports `83.5%` same-next-token agreement on self-generated answers, `76.6%` on documents, and `187/200` on GSM8K for the 2-bit text build vs Meta BF16; (2) Math (Q3 & Q4) and Swift LRU code (Q3) match solo greedy tokens identically (`exact_greedy_parity: true`), whereas 512-token explanation (Q3/Q4) and Q4 code diverge on near-tied logits between `M=1` GEMV and batched `M=8..16` `bfloat16` Trellis kernels (`exact_greedy_parity: false` in the committed log); (3) Single-slab non-NAX Metal 3.0 Trellis numbers (`1.17×–10.35×` across `M=2..32`, `docs/results/logs/trellis-metal3-vs-plain-m6.json`) were measured on M6 forcing the non-NAX path and target M1–M4 hardware.*
+![WholeChip Before & After Scorecard: Stock Mac vs v0.2.1 vs v0.2.2](docs/assets/benchmark-table-v0.2.2-x.png)
 
 ---
 
-## Architecture
+## Try It on Your Mac
 
-- **`Bridge` + `BridgeObjC` (170 lines):** Runtime `dlopen`/`NSClassFromString` lookup for `_ANEInMemoryModel` and `e5rt`, page-aligned zero-copy `IOSurface ↔ MTLBuffer` sharing, and single-`BLOBFILE` weight packing.
-- **`Reference`:** Independent FP32 CPU/Accelerate reference ops and full transformer forward/backward gradient checks (including finite-difference tests).
-- **`Engine`:** Dynamic-weight ANE transformer blocks (`PersistentANELM`), spatial-batched single-`BLOBFILE` `FrozenANETeacher`, SIMD `vImage` conversions, decoupled AdamW/SGD with NaN/Inf guards.
-- **`HybridEngine`:** Native runtime-compiled Metal 4.1 (`0x40001`) FP8 `E4M3` NAX + Direct-Device FlashAttention-2 + BF16 gradients/AdamW moments trainer (`--mode gpu|ane|hybrid|qlora|distill`), checkpoint save/resume with optimizer moments, cosine LR decay, and automatic FP16 fallback when hardware FP8 acceleration (`>= 1.15×` over FP16 `matmul2d`) is absent.
-- **`ServingEngine`:** Fused single-encoder Pure-Swift Metal 3.0/4.1 + ANE synthetic-weight architecture & bandwidth simulator (`ne-serve`: `153.1 tok/s` GPU solo → **`376.6 tok/s`** ANE+GPU speculative, `100% MATCH`, [`docs/results/ne4-speculative-serve-apple-m6-26b131.md`](docs/results/ne4-speculative-serve-apple-m6-26b131.md); `ne-serve --muse30b`: `15.76 tok/s` / `137.2 GB/s` solo → `42.19–106.26 tok/s` spec, `0.89–0.94 ms` ANE stand-in, `100% MATCH`, [`docs/results/muse30b-apple-m6-26b131.json`](docs/results/muse30b-apple-m6-26b131.json)) plus header-only sharded `.safetensors` inspector (`ne-serve --mlx-dir`). Real quantized weight loading into the Swift serving engine is not yet implemented.
-- **`WholeChip.app`:** Native SwiftUI + Swift Charts macOS interface for training, hardware probing (with live probe execution and report provenance), synthetic serving simulation, and local 30B chat via the bundled Python/MLX server script.
-
----
-
-## Quick Start & Reproduction
+Requirements: Apple Silicon Mac running macOS 15+ (Metal 4.1 FP8 training uses Apple M6 / macOS 27.2+; older Macs automatically fall back to FP16).
 
 ```bash
 git clone https://github.com/RavenscarAI/WholeChip.git
 cd WholeChip
 
-# Build all Swift CLIs & macOS app (zero third-party Swift packages)
+# Build the pure-Swift CLIs and native macOS app (zero third-party Swift packages)
 swift build -c release --disable-sandbox
 
-# Run all 35 hardware unit tests (requires Apple Silicon Metal + ANE access)
+# Run all 35 hardware unit tests
 swift test --disable-sandbox
 
-# 1. Hardware probes (ANE constraints + 4-bit LUT CPU check + whole-chip FP16/FP8 controls)
+# Build and launch WholeChip.app
+./scripts/package-app.sh
+open "dist/WholeChip.app"
+```
+
+<details>
+<summary><strong>Reproduce every benchmark command (probes, FP8 training, MLX baseline, distillation, 30B chat)</strong></summary>
+
+```bash
+# 1. Hardware probes (ANE constraints, 4-bit LUT CPU check, whole-chip FP16/FP8 controls)
 .build/release/ne-probe --skip-compile-loop --output-dir /tmp/wc-probe
 .build/release/ne-probe --whole-chip --trials 3 --output-dir /tmp/wc-probe
 .build/release/ne-probe --muse-bench
 
-# 2. Pure-Swift Metal 4.1 FP8 training (reproduces warm 32.9k-34.3k tok/s on M6)
+# 2. Pure-Swift Metal 4.1 FP8 training (reproduces 32.9k-34.3k tok/s on M6)
 .build/release/ne-train --preset stories110m --mode gpu --fp8 \
   --data /path/to/tinystories_data00.bin --format uint16 \
   --steps 400 --gpu-batch 8 --gpu-micro 4 --lr 3e-4 --cosine --val-every 50 --val-seqs 64
 
-# 3. Reproducible Python MLX BF16 baseline on the same TinyStories shard
+# 3. Reproducible Python MLX BF16 baseline on the exact same TinyStories shard
 python3 scripts/bench_mlx_stories110m.py --data /path/to/tinystories_data00.bin --batch 8 --micro 1 --steps 40 --trials 3
 
 # 4. Trained-teacher single-chip ANE||GPU distillation (WholeChip-50M)
@@ -134,30 +76,101 @@ python3 scripts/bench_mlx_stories110m.py --data /path/to/tinystories_data00.bin 
 .build/release/ne-train --preset small50m --mode distill --fp8 --teacher-checkpoint /tmp/wc-teacher-50m \
   --data /path/to/tinystories_data00.bin --format uint16 --steps 150 --gpu-batch 8 --gpu-micro 4 --lr 6e-4 --cosine --val-every 50 --val-seqs 64
 
-# 5. Optional Python 30B chat runner (see scripts/requirements.txt; downloads pinned HF revisions with trust_remote_code=True)
+# 5. Optional Python 30B offline chat runner (downloads pinned HF revisions with trust_remote_code=True)
 python3 -m venv .venv && .venv/bin/pip install -r scripts/requirements.txt
 ./scripts/muse-chat.sh
 
-# 6. Build & launch native macOS app (WholeChip.app)
-./scripts/package-app.sh
-open "dist/WholeChip.app"
+# 6. Verify all 101 custom Trellis Metal kernel parity checks
+.venv/bin/python scripts/test_trellis_kernels.py
 ```
 
----
-
-## Limitations & Scope
-
-- **Hardware coverage:** Core M6 benchmarks and tests were run on a stock **16 GB Apple M6 Mac mini** (`Mac18,5`, macOS `27.2.1` `26B131`), and `ne-probe` / `--whole-chip` has also been verified on a physical **Apple M1** (`macOS 27.3` `26C62`, confirming `supportsHardwareFP8()` stays on FP16 at `1.99 TF` vs `1.62 TF` emulated FP8 while FP16 whole-chip GPU+ANE+CPU reaches **`10.43 TF` = `5.47×`** M1 GPU solo — driven predominantly by M1's `9.24 TF` 16-core ANE; see [`docs/results/whole-chip-apple-m1-26c62.md`](docs/results/whole-chip-apple-m1-26c62.md) and [`docs/results/probe-apple-m1-26c62.md`](docs/results/probe-apple-m1-26c62.md)). Behavior on M2–M5 and Pro/Max/Ultra configurations welcomes community probe submissions.
-- **Private macOS APIs:** WholeChip resolves `AppleNeuralEngine.framework` and `Espresso.framework` dynamically at runtime with SIP enabled. These interfaces are undocumented, changed in macOS 27.2, can break in any future macOS update, and are not suitable for Mac App Store distribution. No Apple source code, headers, or binaries are distributed in this repository.
-- **Training features:** `ne-train` supports cosine LR decay, optimizer-moment checkpointing, and held-out validation loss, but does not yet implement gradient clipping, multi-node distributed training, or general Hugging Face pretrained-weight loading. Scaling the Metal 4.1 FP8 training and ANE distillation architecture to larger unified-memory Mac Studios (e.g. 512 GB) is future roadmap intent, not implemented or benchmarked in `v0.2.1`.
-- **Simulated components clearly labeled:** `ne-serve --muse30b` and `ne-serve` (0.6B) use synthetic weights and simulated acceptance rates to measure verifier and ANE kernel timing; they do not perform real text generation. `QLoRAEngine.swift` quantizes and dequantizes weights to FP32 to measure quantization noise and does not reduce resident memory footprint.
-- **Python 30B runner (`scripts/muse_glimmer_chat.py`):** Uses Python, Apple MLX, and `mlx-lm` (not pure Swift), and requires `trust_remote_code=True` for NetProjects' `glimmer_trellis.py` decoder (default Hugging Face downloads are pinned to verified commit SHAs; see [SECURITY.md](SECURITY.md)).
+</details>
 
 ---
 
-## Citation
+## Verified Benchmarks & Visual Proof
 
-If you use WholeChip or its Apple M6 / macOS 27.2 hardware probe results in your work, please cite the `v0.2.0` Zenodo technical report ([`CITATION.cff`](CITATION.cff)):
+Tested on a stock **16 GB Apple M6 Mac mini** (`Mac18,5`, macOS `27.2.1` `26B131`, SIP enabled) plus a physical **8 GB Apple M1** (`macOS 27.3` `26C62`).
+
+**Raw reports & logs:**  
+[`v0.2.2` M6 Whole-Chip (`64.6–65.8 TF`)](docs/results/whole-chip-apple-m6-26b131-v0.2.2.md) · [`v0.2.2` Real 30B Stock vs Fused](docs/results/logs/muse30b-real-weights-bench-v0.2.2.json) · [`v0.2.2` Swift `ne-serve` 0.6B (`393.9 tok/s`)](docs/results/ne4-speculative-serve-apple-m6-26b131-v0.2.2.md) · [`v0.2.1` Cool M6 Probe (`42.0 TF`)](docs/results/whole-chip-apple-m6-26b131-v0.2.1-cool.md) · [`v0.2.0` Full Report](docs/results/v0.2.0-benchmarks-apple-m6-26b131.md) · [Physical M1 Probe](docs/results/whole-chip-apple-m1-26c62.md) · [Swift `ne-serve --muse30b`](docs/results/muse30b-apple-m6-26b131.json) · [Non-NAX Metal 3.0 Slab](docs/results/logs/trellis-metal3-vs-plain-m6.json) · [Zenodo `v0.2.0` Technical Report](docs/ZENODO-REPORT.md)
+
+![WholeChip Metal 4.1 FP8 NAX Training Benchmarks on Stock 16 GB Apple M6](docs/assets/training-m6.png)
+
+![FP8 vs FP16 400-Step Convergence Curve and Held-Out Validation Loss](docs/assets/convergence-m6.png)
+
+![Single-Chip Pipelined ANE Teacher || FP8 GPU Student Distillation](docs/assets/distillation-m6.png)
+
+### 1. Local Training & On-Chip Distillation (`tinystories_data00.bin`, Warm 3-Trial Medians)
+
+| Workload | Config | Median Speed | Result / Comparison | Raw Log |
+| :--- | :--- | ---: | :--- | :--- |
+| `Stories110M` (`134M`), Python `mlx 0.33.0` (bf16) | `b=8, m=1` | 12,725 tok/s | Reproducible Apple MLX baseline | [`mlx-b8-m1.json`](docs/results/logs/mlx-stories110m-bf16-b8-m1.json) |
+| `Stories110M`, WholeChip Swift **FP16** | `b=8, m=1` | 15,980 tok/s | `1.26×` MLX | [`wc-fp16-m1.jsonl`](docs/results/logs/wc-stories110m-fp16-b8-m1-t1.jsonl) |
+| **`Stories110M`, WholeChip Swift FP8 NAX** | `b=8, m=1` | **26,549 tok/s** | **`2.09×` MLX** (`1.66×` WC FP16) | [`wc-fp8-m1.jsonl`](docs/results/logs/wc-stories110m-fp8-b8-m1-t1.jsonl) |
+| `Stories110M`, Python `mlx 0.33.0` (bf16) | `b=8, m=4` | 13,837 tok/s | Reproducible Apple MLX baseline | [`mlx-b8-m4.json`](docs/results/logs/mlx-stories110m-bf16-b8-m4.json) |
+| **`Stories110M`, WholeChip Swift FP8 NAX** | `b=8, m=4` | **32,876 tok/s** | **`2.38×` MLX** (`1.66×` wall-clock over 400 steps; val `3.2388` vs FP16 `3.2105`) | [`wc-fp8-400.jsonl`](docs/results/logs/wc-curve-stories110m-fp8-400.jsonl) |
+| **`Stories110M`, WholeChip Swift FP8 NAX** | `b=8, m=8` | **34,251 tok/s** | **`2.40×` MLX** (T3: 14,263 tok/s) | [`wc-fp8-m8.jsonl`](docs/results/logs/wc-stories110m-fp8-b8-m8-t1.jsonl) |
+| `Qwen3-0.6B-MHA` (`447M`, 28L), FP16 vs FP8 | `b=4, m=4` | 4,916 → **8,794 tok/s** | **`1.79×`** same-batch (`9,334 tok/s` at `b=8, m=4`) | [`wc-qwen06b.jsonl`](docs/results/logs/wc-qwen06b-fp8-b4-m4.jsonl) |
+| `WholeChip-50M` (`60M`), Solo vs **Trained ANE Teacher** | `b=8, m=4` | 73,766 → **55,718 tok/s** | Val **`4.0429`** vs `4.0686` (`1.80×` pipeline overlap vs sequential) | [`wc-distill.jsonl`](docs/results/logs/wc-distill-student50m-aneteacher.jsonl) |
+
+*Candid note on distillation & FP8 precision: Adding the teacher reduces throughput by `24.5%` versus training the student alone because the GPU computes the teacher's `V=32k` output head + KL loss and hidden states currently stage via CPU. The 400-step FP8 vs FP16 delta (`+0.028` nats) includes kernel fusions and BF16 moments; the clean precision A/B is the identical-kernel `4096³` control below (`2.03×–2.06×`).*
+
+### 2. Whole-Chip Hardware Compute Controls (`ne-probe --whole-chip --trials 3`)
+
+*`v0.2.2` unlocks Dual-ANE (`2×` ANE, 32 cores), swizzled Metal 4.1 NAX, and ARMv9 SME2.1 CPU FP16/FP8 (`ANE cos=0.999921`, `SME_FP16 cos=0.999999`, `SME_FP8 / GPU_FP8 cos=1.000000`). Previous `v0.2.1` and `v0.2.0` medians are preserved side-by-side.*
+
+| Configuration | **`v0.2.2` Dual-ANE + SME2.1** | `v0.2.1` Cool | `v0.2.0` Warm | `v0.2.2` vs MPS FP16 |
+| :--- | ---: | ---: | ---: | :--- |
+| CPU Solo (FP32 AMX → **ARMv9 SME2.1 FP16 / FP8**) | **4.49 / 8.75 TF** | 2.11 TF | 2.10 TF | `0.24×` / **`0.47×`** |
+| Python `mlx 0.33.0` FP16 / BF16 (`4096³`, NAX on) | — | — | 15.26 / 15.30 TF | `0.81×` (v0.2.0 ref) |
+| Metal 4.1 NAX `matmul2d` **FP16 control** | **18.75 TF** | 17.46 TF | 15.92 TF | `1.00×` |
+| Neural Engine Solo (1× ANE → **Dual-ANE 32-core 2×-stream**) | **28.89 TF** *(T1: 33.34)* | 15.56 TF | 17.85 TF | **`1.54×`** *(T1: 1.78×)* |
+| Metal MPS FP16 Solo (`4× 2048³`) | 18.78 TF | 18.96 TF | 18.07 TF | `1.00×` |
+| FP16 GPU + Dual-ANE Simultaneous | **45.22 TF** *(T1: 49.58)* | 24.89 TF | — | **`2.41×`** *(T1: 2.64×)* |
+| **Metal 4.1 NAX `matmul2d` FP8 `E4M3` Solo** | **35.58 TF** | 35.45 TF | 32.75 TF | **`1.89×`** |
+| **Metal 4.1 NAX FP8 + Dual-ANE Simultaneous** | **60.49 TF** | 39.19 TF | — | **`3.22×`** |
+| **Whole-Chip Aggregate (FP8 NAX + Dual-ANE + SME2.1 CPU)** | **64.63 TF** *(T1: **65.81**)* | 42.03 TF | 35.59 TF | **`3.44×`** *(T1: **3.50×**; `+53.8%` vs v0.2.1)* |
+
+### 3. Optional 30B Offline Chat Runner (`scripts/muse_glimmer_chat.py`, MLX + `mlx-lm`)
+
+Raw `v0.2.2` log: [`muse30b-real-weights-bench-v0.2.2.json`](docs/results/logs/muse30b-real-weights-bench-v0.2.2.json) via [`scripts/bench_muse30b_real.py`](scripts/bench_muse30b_real.py) (previous `v0.2.1` log preserved in [`muse30b-real-weights-bench.json`](docs/results/logs/muse30b-real-weights-bench.json)). Upstream credit: NetProjects merged the macOS 27.2 Metal 4.1 compile fix on Dec 26 (`2d96c0e`, after our pinned `774da19`), enabling direct Stock Unfused (`--no-fusions`) vs WholeChip Fused A/B testing in the same run.
+
+| Configuration (`v0.2.2` A/B Run) | Active RAM (Cache) | Explanation (512 tok) | Swift Code (512 tok) | Maths (`3x+7=28`) | Solo M=1 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Stock Unfused + DFlash-2 Q3 (`--no-fusions`) | `8.89 GB` (`0.00 GB`) | 25.70 tok/s (`1.83×`) | 64.95 tok/s (`4.68×`, exact) | 88.57 tok/s (`5.66×`, exact) | 13.89–15.64 tok/s |
+| **WholeChip Fused + DFlash-2 Q3 (Tree-16)** | `8.89 GB` (`0.00 GB`) | **29.61 tok/s** (`1.87×`, `+15.2%`) | **86.44 tok/s** (`5.32×`, **`+33.1%`**, exact) | **106.63 tok/s** (`6.59×`, **`+20.4%`**, exact) | **15.81–16.24 tok/s** |
+| **WholeChip Fused + DFlash-2 Q4 (Tree-16)** | `9.21 GB` (`0.00 GB`) | **30.65 tok/s** (`1.93×`, **`+19.3%`**) | **81.45 tok/s** (`5.14×`, exact) | **98.85 tok/s** (`6.21×`, exact) | **15.85–15.92 tok/s** |
+
+*Caveats: (1) Speculative speedup (`1.87×–6.59×`) combines Meta's DFlash-2 drafter with WholeChip's ultra-fused 10-kernel/layer Metal Trellis pipeline, `FastRotatingKVCache`, and Tree-16 speculative decoding — beating Stock Unfused (`--no-fusions`) by `+15.2%–19.3%` on explanation, `+20.4%` on maths, and `+33.1%` on Swift coding on the exact same machine run. (2) NetProjects reports `83.5%` same-next-token agreement on self-generated answers, `76.6%` on documents, and `187/200` on GSM8K for the 2-bit text build vs Meta BF16. (3) Maths (Q3/Q4) and Swift code (Q3/Q4) match solo greedy tokens identically (`exact_greedy_parity: true`), while 512-token explanation (Q3/Q4) diverges on near-tied `bfloat16` logits between `M=1` and batched kernels (`exact_greedy_parity: false`). (4) Non-NAX Metal 3.0 Trellis numbers (`1.17×–10.35×` across `M=2..32`, `docs/results/logs/trellis-metal3-vs-plain-m6.json`) were measured on one real FFN slab forced onto the non-NAX path on M6 targeting M1–M4 hardware.*
+
+---
+
+## Inside the Codebase
+
+- **`WholeChip.app` (`Sources/WholeChipApp/`):** Native SwiftUI + Swift Charts macOS interface for local 30B chat, FP8 training, live hardware probing with report provenance, and speculative serving simulation.
+- **`HybridEngine` (`Sources/HybridEngine/`):** Runtime-compiled Metal 4.1 FP8 `E4M3` NAX + direct-device FlashAttention-2 + BF16 gradients/AdamW moments trainer (`gpu`, `ane`, `hybrid`, `qlora`, `distill`), checkpoint save/resume with optimizer moments, cosine LR decay, and automatic FP16 fallback when hardware FP8 is absent.
+- **`Engine` + `Bridge` (`Sources/Engine/`, `Sources/Bridge/`, `Sources/BridgeObjC/`):** Direct runtime bridge to Apple Neural Engine (`_ANEInMemoryModel` / `e5rt`, `QoS=33`, zero-alloc I/O, `SharedEvent`) with SIP enabled, Dual-ANE 2×-stream + multi-cluster ARMv9 SME2.1 C/Swift kernels (`SMEMatrixOps.c`), zero-copy `IOSurface ↔ MTLBuffer` sharing, 2-layer fused `FrozenANETeacher`, and CPU-verified M6 ANE hardware probes (`constexpr_lut_to_dense` 4-bit LUT weights at `cos = 1.000000`).
+- **`ServingEngine` (`Sources/ServingEngine/`):** Single-dispatch fused ANE draft (`in-graph KV`) + two-CB zero-race `GPU lmHead ‖ ANE DFlash-2` pipelined Metal 3.0/4.1 synthetic-weight serving simulator (`ne-serve` and `ne-serve --muse30b`) plus header-only `.safetensors` checkpoint inspector (`ne-serve --mlx-dir`).
+- **`Reference` (`Sources/Reference/`):** Independent FP32 CPU/Accelerate reference ops and finite-difference gradient checks backing all 35 Swift tests.
+- **`scripts/trellis_kernels.py` + `scripts/muse_glimmer_chat.py`:** Standalone non-NAX Metal 3.0 & ultra-fused 10-kernel/layer M6 NAX Trellis kernels (`101/101` parity checks) and local 30B Tree-16 streaming chat server.
+
+---
+
+## Honest Limitations & Scope
+
+- **Hardware tested so far:** Core benchmarks were measured on a stock **16 GB Apple M6 Mac mini** (`macOS 27.2.1`), with hardware probes also verified on a physical **Apple M1** (`macOS 27.3`, confirming FP16 fallback and **`10.43 TF` = `5.47×`** M1 GPU solo, driven mostly by M1's `9.24 TF` ANE). Community probe runs on M2–M5 and Pro/Max/Ultra Macs are welcome.
+- **Private macOS APIs:** WholeChip loads `AppleNeuralEngine.framework` and `Espresso.framework` dynamically at runtime with SIP enabled. These interfaces are undocumented, can change in future macOS updates, and are not suitable for Mac App Store distribution. No Apple code, headers, or binaries are included in this repository.
+- **Simulated vs real components:** `ne-serve` (0.6B) and `ne-serve --muse30b` use synthetic weights and simulated acceptance rates to benchmark verifier and ANE kernel timing (real quantized weight loading into the pure-Swift server is roadmap work). `QLoRAEngine.swift` quantizes/dequantizes to FP32 to measure quantization noise and does not cut resident memory.
+- **Training scope:** `ne-train` supports cosine LR decay, optimizer-moment checkpointing, and held-out validation loss, but does not yet include gradient clipping, multi-node distributed training, or general Hugging Face pretrained weight loading. Scaling to 512 GB Mac Studios is roadmap intent, not implemented in `v0.2.2`.
+- **Optional Python 30B runner:** Uses Python, Apple MLX, and `mlx-lm` (not pure Swift), and requires `trust_remote_code=True` for NetProjects' decoder (pinned to verified HF commit SHAs; see [SECURITY.md](SECURITY.md)).
+
+---
+
+## Licensing, Citation & Credits
+
+- **Dual Licensing:** Open source under **[GNU AGPL-3.0](LICENSE)**, with a **[Ravenscar AI Commercial License](COMMERCIAL-LICENSE.md)** available for companies embedding WholeChip in proprietary products or private enterprise deployments. Contact **[hello@ravenscar.ai](mailto:hello@ravenscar.ai)** or visit **[ravenscar.ai/wholechip](https://ravenscar.ai/wholechip)**.
+- **Citation:** If you use WholeChip or its Apple M6 / macOS 27.2 hardware probe findings in research, please cite the `v0.2.0` Zenodo technical report ([`CITATION.cff`](CITATION.cff), DOI: [10.5281/zenodo.25623941](https://doi.org/10.5281/zenodo.25623941)):
 
 ```bibtex
 @misc{carter_scofield_fletcher_2026_wholechip,
@@ -172,10 +185,4 @@ If you use WholeChip or its Apple M6 / macOS 27.2 hardware probe results in your
 }
 ```
 
----
-
-## Licensing, Credits & Non-Affiliation
-
-- **Licensing:** Dual-licensed by **Barnaby Carter-Scofield & Jo Fletcher (Ravenscar AI)** under **[GNU AGPL-3.0](LICENSE)** and the **[Ravenscar AI Commercial License](COMMERCIAL-LICENSE.md)**. For commercial licensing or Apple Silicon engineering inquiries, email **[hello@ravenscar.ai](mailto:hello@ravenscar.ai)**.
-- **Credits:** Full attribution for `maderix/ANE`, `Orion`, `ANEForge`, `Espresso`, `rustane`, Apple MLX / `mlx-lm`, Meta Superintelligence Labs (`Muse Glimmer 1.5`), z-lab / Inco AI (`DFlash-2`), NetProjects (`LayerFit™ TCQ`), and `Sushi` is documented in **[CREDITS.md](CREDITS.md)**.
-- **Non-Affiliation:** WholeChip and Ravenscar AI are **not affiliated with, endorsed by, or sponsored by Apple Inc., Meta Platforms, Inc., NetProjects, Sushi, or z-lab / Inco AI**.
+- **Credits & Non-Affiliation:** Full attribution for `maderix/ANE`, `Orion`, `ANEForge`, `Espresso`, `rustane`, Apple MLX / `mlx-lm`, Meta Superintelligence Labs (`Muse Glimmer 1.5`), z-lab / Inco AI (`DFlash-2`), NetProjects (`LayerFit™ TCQ`), and `Sushi` is in **[CREDITS.md](CREDITS.md)**. WholeChip and Ravenscar AI are **not affiliated with, endorsed by, or sponsored by Apple Inc., Meta Platforms, Inc., NetProjects, Sushi, or z-lab / Inco AI**.

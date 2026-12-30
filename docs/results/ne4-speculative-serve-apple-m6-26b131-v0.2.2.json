@@ -1,0 +1,39 @@
+{
+  "chip" : "Apple M6",
+  "draftCompileMs" : 358.397375,
+  "draftModel" : "ANE-FusedDraft-1L",
+  "macOSBuild" : "26B131",
+  "macOSVersion" : "27.2.1",
+  "rows" : [
+    {
+      "acceptanceRate" : 0.9019607843137255,
+      "avgTokensPerVerify" : 3.5555555555555554,
+      "draftK" : 3,
+      "exactGreedyParity" : true,
+      "speculativeTokPerSec" : 295.06962900960093,
+      "speedup" : 2.0739166756009753,
+      "targetOnlyTokPerSec" : 142.2765111448348
+    },
+    {
+      "acceptanceRate" : 0.8225806451612904,
+      "avgTokensPerVerify" : 4.923076923076923,
+      "draftK" : 5,
+      "exactGreedyParity" : true,
+      "speculativeTokPerSec" : 362.6349965436352,
+      "speedup" : 2.5488043924163954,
+      "targetOnlyTokPerSec" : 142.2765111448348
+    },
+    {
+      "acceptanceRate" : 0.8333333333333334,
+      "avgTokensPerVerify" : 7.111111111111111,
+      "draftK" : 8,
+      "exactGreedyParity" : true,
+      "speculativeTokPerSec" : 393.901603071817,
+      "speedup" : 2.7685638332165214,
+      "targetOnlyTokPerSec" : 142.2765111448348
+    }
+  ],
+  "targetModel" : "Target-28L-0.6B",
+  "timestampUTC" : "2026-12-30T02:15:28Z",
+  "tokensGenerated" : 64
+}

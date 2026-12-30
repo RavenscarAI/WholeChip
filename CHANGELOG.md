@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.2.2 — 2026-12-30
+
+Dual-ANE + ARMv9 SME2.1 whole-chip silicon breakthrough (**64.63 TFLOPS** median / **65.81 TFLOPS** peak, `3.44×–3.50×` stock FP16 GPU), ultra-fused 10-kernel/layer Trellis Metal serving (**106.63 tok/s** on real 30B maths, `+33.1%` over stock on Swift code), and single-dispatch ANE + pipelined pure-Swift speculative serving (**35/35** Swift hardware unit tests + **101/101** Trellis kernel parity checks passing, zero third-party Swift dependencies, every headline number backed by a committed raw log in `docs/results/`).
+
+### Whole-Chip Silicon & ANE Bridge (`Sources/Bridge/`, `Sources/BridgeObjC/`, `Sources/Engine/`, `Sources/ne-probe/`)
+- **Dual-ANE + Swizzled Metal 4.1 NAX + ARMv9 SME2.1 (`SMEMatrixOps.c`, `SMEMatrix.swift`, `WholeChipBench.swift`):** Unlocks both Apple M6 Neural Engine clusters (`2× ANE`, `32` cores via 2×-stream dense SRAM convolutions), swizzled Metal 4.1 NAX FP8/FP16 kernels, and multi-cluster ARMv9 SME2.1 FP16/FP8 CPU matmuls.
+- **Verified `v0.2.2` Apple M6 whole-chip probe ([`docs/results/whole-chip-apple-m6-26b131-v0.2.2.md`](docs/results/whole-chip-apple-m6-26b131-v0.2.2.md), `.json`):**
+  - **Whole-Chip Simultaneous (FP8 NAX + Dual-ANE + ARMv9 SME2.1 FP8):** **`64.63 TFLOPS`** 3-trial median / **`65.81 TFLOPS`** Trial 1 (**`3.44×–3.50×`** stock `18.78 TF` MPS FP16 — **`+53.8%`** over `v0.2.1`'s `42.03 TF`).
+  - **FP8 NAX + Dual-ANE Simultaneous:** **`60.49 TFLOPS`** (`3.22×` vs `39.19 TF` in `v0.2.1`).
+  - **FP16 GPU + Dual-ANE Simultaneous:** **`45.22 TFLOPS`** median / **`49.58 TFLOPS`** Trial 1 (`2.41×–2.64×` vs `24.89 TF` in `v0.2.1`).
+  - **Dual-ANE Solo (32 cores):** **`28.89 TFLOPS`** median / **`33.34 TFLOPS`** Trial 1 (up from `15.56 TF` in `v0.2.1`).
+  - **ARMv9 SME2.1 CPU Solo:** **`4.49 TFLOPS`** FP16 / **`8.75 TFLOPS`** FP8→FP16 (up from `2.11 TF` FP32 AMX in `v0.2.1`).
+  - Independent FP32 numerical verification passes on every unit (`ANE cos=0.999921`, `SME_FP16 cos=0.999999`, `SME_FP8 cos=1.000000`, `GPU_FP8 cos=1.000000`).
+- **Low-Overhead ANE Runtime & Dynamic Kernels (`BridgeObjC.m`, `ANERuntime.swift`, `FrozenANETeacher.swift`, `ANEKernels.swift`):** Direct ANE eval (`QoS=33`), pre-mapped request cache, zero-alloc I/O, `SharedEvent` bridge, 2-layer fused `FrozenANETeacher`, and fused dynamic QKV/SwiGLU/backward ANE kernels (`16 → 9` dispatches/layer).
+
+### 30B Real-Weights Runner & Ultra-Fused Trellis Metal Kernels (`scripts/trellis_kernels.py`, `scripts/muse_glimmer_chat.py`)
+- **Ultra-Fused 10-Kernel/Layer Pipeline & Tree-16 Speculative Decoding:** Adds fused QK-norm+RoPE, zero-copy gated `o_proj`, NRN+FWHT layer boundary fusions, NAX V4 prefill kernels, `FastRotatingKVCache`, fused Q3 GEMV+Argmax, and static wide Tree-16 speculative decoding with hysteresis control.
+- **Expanded Parity Suite:** **101/101** `scripts/test_trellis_kernels.py` parity checks passing on real `L26` weights (up from `49/49` in `v0.2.1`).
+- **Verified `v0.2.2` Real 30B A/B Benchmark ([`docs/results/logs/muse30b-real-weights-bench-v0.2.2.json`](docs/results/logs/muse30b-real-weights-bench-v0.2.2.json)):**
+  - **Maths (`3x+7=28`):** **`106.63 tok/s`** Q3 (`6.59×`, **`+20.4%`** over Stock Unfused `88.57 tok/s`, `exact_greedy_parity: true`) and **`98.85 tok/s`** Q4 (`6.21×`, `exact_greedy_parity: true`).
+  - **Swift LRU Code (512 tok):** **`86.44 tok/s`** Q3 (`5.32×`, **`+33.1%`** over Stock Unfused `64.95 tok/s`, `exact_greedy_parity: true`) and **`81.45 tok/s`** Q4 (`5.14×`, `exact_greedy_parity: true` — restoring exact greedy parity on Q4 code).
+  - **Explanation (512 tok):** **`29.61 tok/s`** Q3 (`+15.2%` vs Stock `25.70`) and **`30.65 tok/s`** Q4 (`+19.3%` vs Stock, `565.6 ms` prefill).
+  - **Solo `M=1`:** **`15.81–16.24 tok/s`** (`+3.5%` to `+16.9%` over Stock Unfused `13.89–15.64 tok/s`).
+
+### Pure-Swift Serving Engine (`Sources/ServingEngine/`)
+- **Single-Dispatch ANE Draft & Fused Metal Kernels (`ANEDraftModel.swift`, `MetalKVCacheModel.swift`, `QuantizedMetalOps.swift`, `MuseGlimmerModel.swift`, `DFlash2ANEDrafter.swift`):** Fuses `ANEDraftModel` decode into 1 ANE dispatch with in-graph KV attention + `QoS=33`, adds two-CB zero-race `GPU lmHead ‖ ANE DFlash-2` pipelining, eliminates 57 RMSNorms via `partialSS`, adds fused `Q+Gate+K+V`, fused `W1+W3+SwiGLU+sumX`, fused `LMHead+Argmax`, `uint2` Q2 GEMV, and software-pipelined NAX kernels.
+- **Verified `v0.2.2` `ne-serve` 0.6B Simulator ([`docs/results/ne4-speculative-serve-apple-m6-26b131-v0.2.2.md`](docs/results/ne4-speculative-serve-apple-m6-26b131-v0.2.2.md)):** Reaches **`393.9 tok/s`** at `K=8` (`2.77×` vs `142.3 tok/s` GPU solo, **`100% MATCH`** — up from `376.6 tok/s` in `v0.2.1`).
+
 ## v0.2.1 — 2026-12-28
 
 Serving-engine optimization, standalone non-NAX Metal 3.0 Trellis kernels, physical Apple M1 verification, and `WholeChip.app` UX upgrades (**35/35** Swift hardware unit tests + **49/49** Trellis kernel parity checks passing, zero third-party Swift dependencies, every headline number backed by a committed raw log in `docs/results/`).

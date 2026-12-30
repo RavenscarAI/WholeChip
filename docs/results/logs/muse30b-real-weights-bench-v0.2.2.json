@@ -1,0 +1,179 @@
+{
+  "timestamp_utc": "2026-12-30T02:14:49Z",
+  "main_revision": "774da19dac78a2542af41b815e86abe3853780d6",
+  "draft_revision": "f443a5b27dd65a8a19807c61126e3f52d8f3bfca",
+  "swap_baseline_mb": 1528.8,
+  "configs": [
+    {
+      "label": "stock_unfused_q3",
+      "fusions_enabled": false,
+      "draft_bits": 3,
+      "device": "applegpu_g18g",
+      "active_gb_loaded": 8.89,
+      "cache_gb_loaded": 0.0,
+      "swap_before_mb": 1528.8,
+      "swap_loaded_mb": 1664.2,
+      "prompts": [
+        {
+          "prompt_name": "math",
+          "effort": "none",
+          "prompt_tokens": 170,
+          "tokens": 106,
+          "solo_tok_s": 15.64,
+          "solo_prefill_ms": 622.3,
+          "dflash_tok_s": 88.57,
+          "speedup": 5.66,
+          "avg_accepted": 8.75,
+          "prefill_ms": 592.2,
+          "exact_greedy_parity": true,
+          "active_gb": 8.89,
+          "swap_after_mb": 1664.2
+        },
+        {
+          "prompt_name": "code_lru",
+          "effort": "none",
+          "prompt_tokens": 163,
+          "tokens": 512,
+          "solo_tok_s": 13.89,
+          "solo_prefill_ms": 602.2,
+          "dflash_tok_s": 64.95,
+          "speedup": 4.68,
+          "avg_accepted": 7.74,
+          "prefill_ms": 728.1,
+          "exact_greedy_parity": true,
+          "active_gb": 8.89,
+          "swap_after_mb": 2155.2
+        },
+        {
+          "prompt_name": "explain",
+          "effort": "none",
+          "prompt_tokens": 163,
+          "tokens": 512,
+          "solo_tok_s": 14.05,
+          "solo_prefill_ms": 683.8,
+          "dflash_tok_s": 25.7,
+          "speedup": 1.83,
+          "avg_accepted": 2.43,
+          "prefill_ms": 655.6,
+          "exact_greedy_parity": false,
+          "active_gb": 8.89,
+          "swap_after_mb": 2289.6
+        }
+      ]
+    },
+    {
+      "label": "wholechip_fused_q3",
+      "fusions_enabled": true,
+      "draft_bits": 3,
+      "device": "applegpu_g18g",
+      "active_gb_loaded": 8.89,
+      "cache_gb_loaded": 0.0,
+      "swap_before_mb": 2225.6,
+      "swap_loaded_mb": 2209.6,
+      "prompts": [
+        {
+          "prompt_name": "math",
+          "effort": "none",
+          "prompt_tokens": 170,
+          "tokens": 106,
+          "solo_tok_s": 16.19,
+          "solo_prefill_ms": 553.3,
+          "dflash_tok_s": 106.63,
+          "speedup": 6.59,
+          "avg_accepted": 9.55,
+          "prefill_ms": 584.1,
+          "exact_greedy_parity": true,
+          "active_gb": 8.89,
+          "swap_after_mb": 2185.6
+        },
+        {
+          "prompt_name": "code_lru",
+          "effort": "none",
+          "prompt_tokens": 163,
+          "tokens": 512,
+          "solo_tok_s": 16.24,
+          "solo_prefill_ms": 594.0,
+          "dflash_tok_s": 86.44,
+          "speedup": 5.32,
+          "avg_accepted": 7.74,
+          "prefill_ms": 579.6,
+          "exact_greedy_parity": true,
+          "active_gb": 8.89,
+          "swap_after_mb": 2073.6
+        },
+        {
+          "prompt_name": "explain",
+          "effort": "none",
+          "prompt_tokens": 163,
+          "tokens": 512,
+          "solo_tok_s": 15.81,
+          "solo_prefill_ms": 596.7,
+          "dflash_tok_s": 29.61,
+          "speedup": 1.87,
+          "avg_accepted": 2.84,
+          "prefill_ms": 662.6,
+          "exact_greedy_parity": false,
+          "active_gb": 8.89,
+          "swap_after_mb": 2715.9
+        }
+      ]
+    },
+    {
+      "label": "wholechip_fused_q4",
+      "fusions_enabled": true,
+      "draft_bits": 4,
+      "device": "applegpu_g18g",
+      "active_gb_loaded": 9.21,
+      "cache_gb_loaded": 0.0,
+      "swap_before_mb": 2595.9,
+      "swap_loaded_mb": 2563.9,
+      "prompts": [
+        {
+          "prompt_name": "math",
+          "effort": "none",
+          "prompt_tokens": 170,
+          "tokens": 106,
+          "solo_tok_s": 15.92,
+          "solo_prefill_ms": 569.1,
+          "dflash_tok_s": 98.85,
+          "speedup": 6.21,
+          "avg_accepted": 9.55,
+          "prefill_ms": 567.5,
+          "exact_greedy_parity": true,
+          "active_gb": 9.21,
+          "swap_after_mb": 2539.8
+        },
+        {
+          "prompt_name": "code_lru",
+          "effort": "none",
+          "prompt_tokens": 163,
+          "tokens": 512,
+          "solo_tok_s": 15.85,
+          "solo_prefill_ms": 609.2,
+          "dflash_tok_s": 81.45,
+          "speedup": 5.14,
+          "avg_accepted": 7.86,
+          "prefill_ms": 602.3,
+          "exact_greedy_parity": true,
+          "active_gb": 9.21,
+          "swap_after_mb": 2379.8
+        },
+        {
+          "prompt_name": "explain",
+          "effort": "none",
+          "prompt_tokens": 163,
+          "tokens": 512,
+          "solo_tok_s": 15.88,
+          "solo_prefill_ms": 615.3,
+          "dflash_tok_s": 30.65,
+          "speedup": 1.93,
+          "avg_accepted": 2.9,
+          "prefill_ms": 565.6,
+          "exact_greedy_parity": false,
+          "active_gb": 9.21,
+          "swap_after_mb": 1606.6
+        }
+      ]
+    }
+  ]
+}
